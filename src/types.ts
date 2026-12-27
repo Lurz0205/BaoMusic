@@ -12,7 +12,7 @@ export interface TrackData {
     username: string;
     avatarUrl?: string;
   };
-  source: 'youtube' | 'unknown' | 'spotify';
+  source: 'youtube' | 'unknown' | 'spotify' | 'soundcloud';
 }
 
 export interface QueueState {
@@ -41,6 +41,7 @@ export interface BotStatus {
   activePlayersCount: number;
   hasCookies: boolean;
   isConfigured: boolean;
+  daveLoaded?: boolean;
 }
 
 export interface CommandInfo {

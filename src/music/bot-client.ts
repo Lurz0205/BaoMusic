@@ -1,5 +1,6 @@
 import { Client, GatewayIntentBits } from 'discord.js';
 import { config } from '../config/index.js';
+import { checkDaveSupport } from '../extractor/index.js';
 import { registerAllEvents } from '../events/index.js';
 import { logger } from '../utils/logger.js';
 import { BotStatus } from '../types.js';
@@ -8,16 +9,10 @@ import { playerManager } from './PlayerManager.js';
 let clientInstance: Client | null = null;
 let botStartTime = 0;
 
-/**
- * Get active Discord Client instance
- */
 export function getBotClient(): Client | null {
   return clientInstance;
 }
 
-/**
- * Starts the Discord Bot client.
- */
 export async function startBot(): Promise<boolean> {
   if (clientInstance) {
     logger.warn('Discord Bot client is already running!');
@@ -25,13 +20,13 @@ export async function startBot(): Promise<boolean> {
   }
 
   if (!config.isConfigured) {
-    logger.warn('Bot token or Client ID is missing. Discord Bot will not start automatically.');
+    logger.warn('BOT_TOKEN or CLIENT_ID is missing. Discord Bot will not start automatically.');
     return false;
   }
 
   try {
     logger.info('Initializing Discord Bot Client...');
-    
+
     const client = new Client({
       intents: [
         GatewayIntentBits.Guilds,
@@ -40,27 +35,44 @@ export async function startBot(): Promise<boolean> {
       ],
     });
 
-    // Register event listeners
+    // Diagnostic Gateway/WebSocket close code & error logging
+    client.on('error', (err) => {
+      logger.error(`[DISCORD] Client error: ${err.message}`, err, 'DISCORD');
+    });
+    client.on('warn', (msg) => {
+      logger.warn(`[DISCORD] ${msg}`, 'DISCORD');
+    });
+    client.on('shardDisconnect', (event, shardId) => {
+      logger.warn(
+        `[DISCORD] Shard ${shardId} disconnected | code=${event.code} | reason=${event.reason || 'none'}`,
+        'DISCORD'
+      );
+    });
+    client.on('shardReconnecting', (shardId) => {
+      logger.info(`[DISCORD] Shard ${shardId} reconnecting...`, 'DISCORD');
+    });
+    client.on('shardError', (err, shardId) => {
+      logger.error(`[DISCORD] Shard ${shardId} error: ${err.message}`, err, 'DISCORD');
+    });
+
     registerAllEvents(client);
 
     logger.info('Logging in to Discord...');
     await client.login(config.token);
-    
+
     clientInstance = client;
     botStartTime = Math.floor(Date.now() / 1000);
-    logger.success('Discord Bot client successfully connected and running!');
+    logger.success('Discord Bot client connected and running!');
     return true;
   } catch (err: any) {
-    logger.error('Failed to login or start the Discord Bot client:', err);
+    logger.error('Failed to login or start Discord Bot client:', err);
     clientInstance = null;
     return false;
   }
 }
 
-/**
- * Stop the Discord Bot client.
- */
 export async function stopBot(): Promise<void> {
+  playerManager.destroyAll();
   if (clientInstance) {
     logger.info('Stopping Discord Bot Client...');
     try {
@@ -74,12 +86,10 @@ export async function stopBot(): Promise<void> {
   }
 }
 
-/**
- * Returns current status of the bot for the API and dashboard.
- */
 export function getBotStatus(): BotStatus {
   const isOnline = clientInstance !== null && clientInstance.readyAt !== null;
-  
+  const dave = checkDaveSupport();
+
   return {
     online: isOnline,
     username: clientInstance?.user?.username || null,
@@ -90,5 +100,6 @@ export function getBotStatus(): BotStatus {
     activePlayersCount: playerManager.activeCount,
     hasCookies: config.hasCookies,
     isConfigured: config.isConfigured,
+    daveLoaded: dave.loaded,
   };
 }

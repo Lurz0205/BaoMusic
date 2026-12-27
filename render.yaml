@@ -1,10 +1,10 @@
 services:
   - type: web
-    name: discord-music-bot
-    env: node
+    name: baomusic-discord-bot
+    env: docker
     plan: free
-    buildCommand: npm install && npm run build
-    startCommand: npm start
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
     envVars:
       - key: BOT_TOKEN
         sync: false
@@ -14,5 +14,19 @@ services:
         value: 3000
       - key: NODE_ENV
         value: production
-      - key: COOKIE_PATH
+      - key: DASHBOARD_URL
+        value: https://baomusic-4rk8.onrender.com
+      - key: YTDLP_COOKIES_PATH
         value: cookies/cookie.txt
+      - key: YTDLP_COOKIES_BASE64
+        sync: false
+      - key: YTDLP_PROXY
+        sync: false
+      - key: SPOTIFY_CLIENT_ID
+        sync: false
+      - key: SPOTIFY_CLIENT_SECRET
+        sync: false
+      - key: IDLE_LEAVE_MS
+        value: 120000
+      - key: EMPTY_CHANNEL_LEAVE_MS
+        value: 30000

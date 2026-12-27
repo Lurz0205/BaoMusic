@@ -51,11 +51,10 @@ export const joinCommand = {
           interaction.channelId || undefined
         );
       } else {
-        // Just update connection if already exists
-        existingQueue.connection = connection;
-        existingQueue.voiceChannelId = voiceChannel.id;
-        existingQueue.channelName = voiceChannel.name;
-        connection.subscribe(existingQueue.player);
+        existingQueue.replaceConnection(connection, voiceChannel.id, voiceChannel.name);
+        if (interaction.channelId) {
+          existingQueue.textChannelId = interaction.channelId;
+        }
       }
 
       await interaction.reply({

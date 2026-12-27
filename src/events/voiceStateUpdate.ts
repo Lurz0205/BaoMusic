@@ -11,37 +11,43 @@ export function registerVoiceStateUpdateEvent(client: Client) {
     const botId = client.user?.id;
     if (!botId) return;
 
-    // Case 1: Bot got disconnected from voice channel by someone else
+    // Case 1: Bot was disconnected/kicked from voice channel
     if (oldState.member?.id === botId && oldState.channelId && !newState.channelId) {
-      logger.music(`Bot disconnected from voice channel "${oldState.channel?.name}" by admin. Cleaning up queue.`, 'disconnected');
+      logger.music(
+        `Bot disconnected from "${oldState.channel?.name || oldState.channelId}". Cleaning up queue.`,
+        'disconnected'
+      );
       playerManager.delete(guildId);
       return;
     }
 
-    // Case 2: Bot is alone in the voice channel (all members left)
-    const voiceChannel = queue.voiceChannelId 
-      ? oldState.guild.channels.cache.get(queue.voiceChannelId) 
+    // Case 2: Bot was moved to another voice channel
+    if (
+      oldState.member?.id === botId &&
+      newState.channelId &&
+      oldState.channelId !== newState.channelId
+    ) {
+      queue.voiceChannelId = newState.channelId;
+      queue.channelName = newState.channel?.name || queue.channelName;
+      logger.info(`Bot moved to voice channel "${queue.channelName}" in "${queue.guildName}".`, 'VOICE');
+    }
+
+    // Case 3: Check if bot is alone (no human members left in the voice channel)
+    const voiceChannel = queue.voiceChannelId
+      ? oldState.guild.channels.cache.get(queue.voiceChannelId)
       : null;
 
-    if (voiceChannel && voiceChannel.isVoiceBased()) {
-      // Filter non-bot members
-      const humanMembers = voiceChannel.members.filter((m) => !m.user.bot);
-      
-      if (humanMembers.size === 0 && !queue.is247) {
-        logger.music(`Voice channel "${voiceChannel.name}" is empty of human users. Leaving in 30 seconds to save bandwidth.`, 'idle');
-        
-        // Start rapid leave timer for empty channel (30s)
-        setTimeout(() => {
-          const updatedChannel = oldState.guild.channels.cache.get(queue.voiceChannelId);
-          if (updatedChannel && updatedChannel.isVoiceBased()) {
-            const currentHumans = updatedChannel.members.filter((m) => !m.user.bot);
-            if (currentHumans.size === 0 && !queue.is247 && playerManager.has(guildId)) {
-              logger.music(`Leaving voice channel "${updatedChannel.name}" due to emptiness.`, 'empty_leave');
-              playerManager.delete(guildId);
-            }
-          }
-        }, 30_000);
-      }
+    if (!voiceChannel || !voiceChannel.isVoiceBased()) return;
+
+    const humanMembers = voiceChannel.members.filter((m) => !m.user.bot);
+    if (humanMembers.size === 0 && !queue.is247) {
+      queue.scheduleEmptyChannelLeave(() => {
+        const updatedChannel = oldState.guild.channels.cache.get(queue.voiceChannelId);
+        if (!updatedChannel || !updatedChannel.isVoiceBased()) return true;
+        return updatedChannel.members.filter((m) => !m.user.bot).size === 0;
+      });
+    } else if (humanMembers.size > 0) {
+      queue.cancelEmptyChannelLeave();
     }
   });
 }

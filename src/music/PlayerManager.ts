@@ -6,9 +6,10 @@ import { QueueState } from '../types.js';
 export class PlayerManager {
   private static instance: PlayerManager;
   private queues: Map<string, GuildQueue> = new Map();
+  private listeners: Set<() => void> = new Set();
 
   private constructor() {
-    // Singleton pattern
+    // Singleton
   }
 
   public static getInstance(): PlayerManager {
@@ -18,24 +19,31 @@ export class PlayerManager {
     return PlayerManager.instance;
   }
 
-  /**
-   * Retrieves an active guild queue.
-   */
+  public subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  public notifyChange(): void {
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber error
+      }
+    }
+  }
+
   public get(guildId: string): GuildQueue | undefined {
-    logger.info(`PlayerManager.get called for guildId: ${guildId}. Queues size: ${this.queues.size}`);
     return this.queues.get(guildId);
   }
 
-  /**
-   * Checks if an active guild queue exists.
-   */
   public has(guildId: string): boolean {
     return this.queues.has(guildId);
   }
 
-  /**
-   * Creates and registers a new GuildQueue.
-   */
   public create(
     guildId: string,
     guildName: string,
@@ -44,11 +52,9 @@ export class PlayerManager {
     channelName: string,
     textChannelId?: string
   ): GuildQueue {
-    logger.info(`PlayerManager.create called for guildId: ${guildId}, guildName: ${guildName}`);
-    // If existing queue exists, destroy it first
     const existing = this.queues.get(guildId);
     if (existing) {
-      logger.warn(`GuildQueue already exists for guild "${guildName}" (${guildId}). Destroying first.`);
+      logger.warn(`Replacing existing GuildQueue for "${guildName}" (${guildId}).`, 'QUEUE');
       existing.destroy();
     }
 
@@ -61,42 +67,48 @@ export class PlayerManager {
       textChannelId,
       () => {
         this.queues.delete(guildId);
-        logger.info(`Removed GuildQueue reference from PlayerManager for guild: ${guildId}`);
+        logger.info(`Removed GuildQueue for guild: ${guildId}`, 'QUEUE');
+        this.notifyChange();
+      },
+      () => {
+        this.notifyChange();
       }
     );
 
     this.queues.set(guildId, queue);
-    logger.success(`Created GuildQueue for guild "${guildName}" (${guildId}) in voice: "${channelName}"`);
+    logger.success(`Created GuildQueue for "${guildName}" (${guildId}) in "${channelName}"`, 'QUEUE');
+    this.notifyChange();
     return queue;
   }
 
-  /**
-   * Cleans up and deletes a GuildQueue.
-   */
   public delete(guildId: string): boolean {
     const queue = this.queues.get(guildId);
     if (queue) {
       queue.destroy();
       this.queues.delete(guildId);
-      logger.info(`Deleted GuildQueue for guild: ${guildId}`);
+      this.notifyChange();
       return true;
     }
     return false;
   }
 
-  /**
-   * Return a count of all active voice connections
-   */
+  public destroyAll(): void {
+    const ids = Array.from(this.queues.keys());
+    for (const id of ids) {
+      this.delete(id);
+    }
+    if (ids.length > 0) {
+      logger.info(`Destroyed ${ids.length} active GuildQueue(s) during shutdown.`, 'QUEUE');
+    }
+  }
+
   public get activeCount(): number {
     return this.queues.size;
   }
 
-  /**
-   * List state details of all active players
-   */
   public listStates(): QueueState[] {
     const states: QueueState[] = [];
-    for (const [_, queue] of this.queues) {
+    for (const queue of this.queues.values()) {
       try {
         states.push(queue.getQueueState());
       } catch (err) {

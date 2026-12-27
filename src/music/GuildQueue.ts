@@ -1,9 +1,9 @@
-import { 
-  Message, 
-  EmbedBuilder, 
-  ActionRowBuilder, 
-  ButtonBuilder, 
-  ButtonStyle 
+import {
+  Message,
+  EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
 } from 'discord.js';
 import {
   AudioPlayer,
@@ -14,46 +14,68 @@ import {
   VoiceConnectionDisconnectReason,
   entersState,
   AudioResource,
-  createAudioResource,
+  VoiceConnectionState,
+  AudioPlayerError,
 } from '@discordjs/voice';
-import { Track } from './Track.js';
+import { config } from '../config/index.js';
+import { AudioStreamHandle } from '../extractor/index.js';
 import { QueueState } from '../types.js';
 import { logger } from '../utils/logger.js';
-import { YouTubeSearch, searchYouTube } from '../utils/youtube-search.js';
 import { getBotClient } from './bot-client.js';
+import { Track } from './Track.js';
+import { describeVoiceCloseCode, recordVoiceEvent } from './voice-diagnostics.js';
+
+const MAX_REJOIN_ATTEMPTS = 3;
+const MAX_PREVIOUS_TRACKS = 20;
 
 export class GuildQueue {
   public readonly guildId: string;
   public readonly guildName: string;
   public connection: VoiceConnection;
   public readonly player: AudioPlayer;
-  
+
   public tracks: Track[] = [];
   public previousTracks: Track[] = [];
   public currentTrack: Track | null = null;
   public currentResource: AudioResource<Track> | null = null;
-  
+  private activeStreamHandle: AudioStreamHandle | null = null;
+
   public loopMode: 'off' | 'track' | 'queue' = 'off';
   public volume = 100;
   public is247 = false;
   public voiceChannelId: string;
   public channelName = '';
   public textChannelId?: string;
-  
-  private isDisconnecting = false;
-  private reconnectTimeout?: NodeJS.Timeout;
-
-  private nowPlayingMessage: Message | null = null;
   public playbackDuration = 0;
+
+  private isDisconnecting = false;
   private isProcessing = false;
+  private isTransitioningPrevious = false;
+  private isEnteringState = false;
   private isMessaging = false;
   private lastMessageTrackUrl: string | null = null;
   private lastMessageTime = 0;
+  private nowPlayingMessage: Message | null = null;
+
+  private reconnectTimeout?: NodeJS.Timeout;
+  private idleTimer?: NodeJS.Timeout;
+  private emptyChannelTimer?: NodeJS.Timeout;
+  private messagingResetTimer?: NodeJS.Timeout;
+  private errorAdvanceTimer?: NodeJS.Timeout;
   private playbackInterval: NodeJS.Timeout | null = null;
-  
-  private isTransitioningPrevious = false;
+
   private readonly onDestroy?: () => void;
-  
+  private readonly onChange?: () => void;
+
+  // Bound listener references so we can attach once and detach cleanly without leaking
+  private readonly handleConnectionStateChange: (
+    oldState: VoiceConnectionState,
+    newState: VoiceConnectionState
+  ) => void;
+  private readonly handleConnectionError: (error: Error) => void;
+  private readonly handlePlayerIdle: () => void;
+  private readonly handlePlayerError: (error: AudioPlayerError) => void;
+
   constructor(
     guildId: string,
     guildName: string,
@@ -61,7 +83,8 @@ export class GuildQueue {
     voiceChannelId: string,
     channelName: string,
     textChannelId?: string,
-    onDestroy?: () => void
+    onDestroy?: () => void,
+    onChange?: () => void
   ) {
     this.guildId = guildId;
     this.guildName = guildName;
@@ -70,27 +93,38 @@ export class GuildQueue {
     this.channelName = channelName;
     this.textChannelId = textChannelId;
     this.onDestroy = onDestroy;
+    this.onChange = onChange;
 
     this.player = createAudioPlayer();
-    
-    // Increase max listeners significantly to prevent memory leak warnings during rapid state changes
-    try {
-      this.player.setMaxListeners(100);
-      this.connection.setMaxListeners(100);
-    } catch (e) {
-      logger.warn('Failed to setMaxListeners on player or connection:', e);
-    }
 
+    this.handleConnectionStateChange = (oldState, newState) => {
+      void this.onConnectionStateChange(oldState, newState);
+    };
+    this.handleConnectionError = (error) => {
+      logger.error(`[VOICE] Connection error in "${this.guildName}": ${error.message}`, error, 'VOICE');
+    };
+    this.handlePlayerIdle = () => {
+      if (this.isDisconnecting) return;
+      logger.music(`Track finished in "${this.guildName}". Transitioning.`, 'idle');
+      void this.handleTrackFinished();
+    };
+    this.handlePlayerError = (error) => {
+      if (this.isDisconnecting) return;
+      const failedTitle = this.currentTrack?.title || 'unknown track';
+      logger.error(`[PLAYER] Stream error for "${failedTitle}" in "${this.guildName}": ${error.message}`, error, 'VOICE');
+      this.cleanupActiveStream();
+      void this.notifyTextChannel(`⚠️ Lỗi khi phát **${failedTitle}**: ${error.message}. Đang chuyển bài tiếp theo...`);
+      void this.handleTrackFinished();
+    };
+
+    this.bindPlayerListeners();
+    this.bindConnectionListeners(this.connection);
     this.connection.subscribe(this.player);
 
-    this.setupPlayerListeners();
-    this.setupConnectionListeners();
-    
-    // Start tracking duration every 500ms for smoother updates
     this.playbackInterval = setInterval(() => {
+      if (this.isDisconnecting) return;
       const state = this.player.state;
       if (state.status === AudioPlayerStatus.Playing && this.currentResource) {
-        // resource.playbackDuration is in ms
         this.playbackDuration = Math.floor(this.currentResource.playbackDuration / 1000);
       } else if (state.status === AudioPlayerStatus.Idle) {
         this.playbackDuration = 0;
@@ -98,296 +132,440 @@ export class GuildQueue {
     }, 500);
   }
 
-  public async setNowPlayingMessage(message: Message | null): Promise<void> {
-    if (this.nowPlayingMessage) {
+  private bindPlayerListeners(): void {
+    this.player.on(AudioPlayerStatus.Idle, this.handlePlayerIdle);
+    this.player.on('error', this.handlePlayerError);
+  }
+
+  private bindConnectionListeners(conn: VoiceConnection): void {
+    conn.on('stateChange', this.handleConnectionStateChange);
+    conn.on('error', this.handleConnectionError);
+  }
+
+  private unbindConnectionListeners(conn: VoiceConnection): void {
+    try {
+      conn.off('stateChange', this.handleConnectionStateChange);
+      conn.off('error', this.handleConnectionError);
+    } catch {
+      // Ignore if already destroyed
+    }
+  }
+
+  /**
+   * Cleanly replaces the active VoiceConnection (used by /join when moving channels)
+   * without leaking listeners on the previous connection.
+   */
+  public replaceConnection(
+    newConnection: VoiceConnection,
+    voiceChannelId: string,
+    channelName: string
+  ): void {
+    if (this.connection === newConnection) {
+      this.voiceChannelId = voiceChannelId;
+      this.channelName = channelName;
+      return;
+    }
+
+    const oldConnection = this.connection;
+    this.unbindConnectionListeners(oldConnection);
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = undefined;
+    }
+
+    this.connection = newConnection;
+    this.voiceChannelId = voiceChannelId;
+    this.channelName = channelName;
+    this.isEnteringState = false;
+
+    this.bindConnectionListeners(newConnection);
+    newConnection.subscribe(this.player);
+
+    try {
+      if (oldConnection.state.status !== VoiceConnectionStatus.Destroyed) {
+        oldConnection.destroy();
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+  }
+
+  private async onConnectionStateChange(
+    oldState: VoiceConnectionState,
+    newState: VoiceConnectionState
+  ): Promise<void> {
+    if (this.isDisconnecting) return;
+
+    logger.info(
+      `State: ${oldState.status} -> ${newState.status} in "${this.guildName}"`,
+      'VOICE'
+    );
+
+    if (newState.status === VoiceConnectionStatus.Disconnected) {
+      if (newState.reason === VoiceConnectionDisconnectReason.Manual) {
+        recordVoiceEvent({
+          guildName: this.guildName,
+          status: 'disconnected',
+          closeCode: null,
+          label: 'MANUAL',
+          detail: 'Disconnected manually',
+        });
+        logger.music(`Manual disconnect from "${this.guildName}".`, 'disconnected');
+        this.destroy();
+        return;
+      }
+
+      const closeCode =
+        newState.reason === VoiceConnectionDisconnectReason.WebSocketClose
+          ? newState.closeCode
+          : undefined;
+      const closeInfo = describeVoiceCloseCode(closeCode);
+
+      recordVoiceEvent({
+        guildName: this.guildName,
+        status: 'disconnected',
+        closeCode: closeInfo.code >= 0 ? closeInfo.code : null,
+        label: closeInfo.label,
+        detail: closeInfo.description,
+      });
+
+      logger.warn(
+        `Disconnected in "${this.guildName}" | reason=${VoiceConnectionDisconnectReason[newState.reason]} | closeCode=${closeInfo.code} (${closeInfo.label}) — ${closeInfo.description}`,
+        'VOICE'
+      );
+
+      if (!closeInfo.shouldReconnect) {
+        if (closeInfo.userHint) {
+          void this.notifyTextChannel(`❌ ${closeInfo.userHint}`);
+        }
+        this.destroy();
+        return;
+      }
+
+      if (this.connection.rejoinAttempts >= MAX_REJOIN_ATTEMPTS) {
+        logger.warn(
+          `Max rejoin attempts (${MAX_REJOIN_ATTEMPTS}) exceeded in "${this.guildName}". Cleaning up.`,
+          'VOICE'
+        );
+        void this.notifyTextChannel('❌ Mất kết nối thoại nhiều lần, bot đã tự rời kênh.');
+        this.destroy();
+        return;
+      }
+
+      const delayMs = 1500 * (this.connection.rejoinAttempts + 1);
+      logger.info(`Scheduling voice rejoin attempt ${this.connection.rejoinAttempts + 1}/${MAX_REJOIN_ATTEMPTS} in ${delayMs}ms...`, 'VOICE');
+      if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = setTimeout(() => {
+        if (this.isDisconnecting) return;
+        try {
+          if (this.connection.state.status === VoiceConnectionStatus.Disconnected) {
+            this.connection.rejoin();
+          }
+        } catch (err: any) {
+          logger.error(`Failed to rejoin voice in "${this.guildName}": ${err?.message || err}`, undefined, 'VOICE');
+        }
+      }, delayMs);
+      return;
+    }
+
+    if (newState.status === VoiceConnectionStatus.Destroyed) {
+      this.destroy();
+      return;
+    }
+
+    recordVoiceEvent({
+      guildName: this.guildName,
+      status: newState.status,
+      closeCode: null,
+      label: null,
+      detail: `${oldState.status} -> ${newState.status}`,
+    });
+
+    if (newState.status === VoiceConnectionStatus.Ready) {
+      this.isEnteringState = false;
+      if (this.reconnectTimeout) {
+        clearTimeout(this.reconnectTimeout);
+        this.reconnectTimeout = undefined;
+      }
+      return;
+    }
+
+    if (
+      newState.status === VoiceConnectionStatus.Connecting ||
+      newState.status === VoiceConnectionStatus.Signalling
+    ) {
+      if (this.isEnteringState) return;
+      this.isEnteringState = true;
       try {
-        // Use a safe wrapper for deletion
-        await this.nowPlayingMessage.delete().catch(() => null);
-      } catch (error) {
-        logger.error('Failed to delete previous now playing message:', error);
+        await entersState(this.connection, VoiceConnectionStatus.Ready, 15_000);
+      } catch {
+        if (!this.isDisconnecting && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+          logger.warn(
+            `Voice signaling timed out (15s) in "${this.guildName}" (state=${this.connection.state.status}). Check @snazzah/davey (DAVE E2EE) and network/UDP access.`,
+            'VOICE'
+          );
+          this.destroy();
+        }
+      } finally {
+        this.isEnteringState = false;
       }
     }
-    this.nowPlayingMessage = message;
   }
 
-
-
-  private isEnteringState = false;
-  /**
-   * Set up voice connection status listeners to handle disconnects and reconnects gracefully.
-   */
-  private setupConnectionListeners() {
-    this.connection.on('stateChange', async (oldState, newState) => {
-      logger.info(`Voice Connection State: ${oldState.status} -> ${newState.status} in "${this.guildName}"`);
-
-      if (newState.status === VoiceConnectionStatus.Disconnected) {
-        if (newState.reason === VoiceConnectionDisconnectReason.Manual) {
-          // Manual disconnect, clean up immediately
-          logger.music(`Manual disconnect from "${this.guildName}" voice channel.`, 'disconnected');
-          this.destroy();
-        } else if (this.connection.rejoinAttempts < 5) {
-          // Automatic reconnect if kicked or connection dropped
-          logger.music(`Disconnected due to network issue. Retrying connection in 2 seconds...`, 'reconnect');
-          
-          if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-          this.reconnectTimeout = setTimeout(() => {
-            try {
-              this.connection.rejoin();
-            } catch (err) {
-              logger.error(`Failed to rejoin voice connection in "${this.guildName}":`, err);
-            }
-          }, 2000);
-        } else {
-          logger.music(`Max rejoin attempts exceeded. Cleaning up voice queue for "${this.guildName}".`, 'disconnected');
-          this.destroy();
-        }
-      } else if (newState.status === VoiceConnectionStatus.Destroyed) {
-        this.destroy();
-      } else if (newState.status === VoiceConnectionStatus.Connecting || newState.status === VoiceConnectionStatus.Signalling) {
-        // Prevent voice connection freeze during signallings
-        if (this.isEnteringState) return;
-        this.isEnteringState = true;
-        try {
-          await entersState(this.connection, VoiceConnectionStatus.Ready, 15_000);
-        } catch (err) {
-          if (this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
-            logger.error(`Voice channel signaling timed out for "${this.guildName}". Destroying connection.`, err);
-            this.connection.destroy();
-          }
-        } finally {
-          this.isEnteringState = false;
-        }
+  private cleanupActiveStream(): void {
+    if (this.activeStreamHandle) {
+      try {
+        this.activeStreamHandle.kill();
+      } catch {
+        // ignore
       }
-    });
+      this.activeStreamHandle = null;
+    }
+    this.currentResource = null;
   }
 
-  /**
-   * Set up audio player event listeners (e.g. play next track when idle, catch stream errors).
-   */
-  private setupPlayerListeners() {
-    // When the track ends, automatically transition
-    this.player.on(AudioPlayerStatus.Idle, () => {
-      logger.music(`Track finished in "${this.guildName}". Transitioning.`, 'idle');
-      this.handleTrackFinished();
-    });
-
-    // Handle stream errors gracefully to prevent crashing and retry playing the next track
-    this.player.on('error', (error) => {
-      logger.error(`Audio player stream error in "${this.guildName}":`, error);
-      // Skip the corrupted track and play next
-      this.handleTrackFinished();
-    });
-  }
-
-  /**
-   * Play the current track at the top of the queue or continue playing
-   */
-  public async play(): Promise<void> {
-    if (this.isProcessing) return;
-    
+  private async notifyTextChannel(content: string): Promise<void> {
+    if (!this.textChannelId) return;
     try {
-      if (this.player.state.status === AudioPlayerStatus.Paused) {
-        this.player.unpause();
-        logger.music(`Unpaused music queue in "${this.guildName}"`, 'resume');
-        return;
+      const client = getBotClient();
+      if (!client) return;
+      const channel =
+        client.channels.cache.get(this.textChannelId) ||
+        (await client.channels.fetch(this.textChannelId).catch(() => null));
+      if (channel && channel.isTextBased() && 'send' in channel) {
+        await (channel as any).send({ content: content.slice(0, 1900) });
       }
+    } catch (err: any) {
+      logger.warn(`Failed to send notification to text channel ${this.textChannelId}: ${err?.message || err}`, 'QUEUE');
+    }
+  }
 
-      if (this.tracks.length === 0) {
-        logger.music(`Queue is empty for "${this.guildName}". Play skipped.`, 'info');
-        this.startIdleLeaveTimer();
-        return;
-      }
+  public async setNowPlayingMessage(message: Message | null): Promise<void> {
+    const prev = this.nowPlayingMessage;
+    this.nowPlayingMessage = message;
+    if (prev) {
+      await prev.delete().catch(() => null);
+    }
+  }
 
-      this.isProcessing = true;
+  public async play(): Promise<void> {
+    if (this.isDisconnecting || this.isProcessing) return;
+
+    if (this.player.state.status === AudioPlayerStatus.Paused) {
+      this.player.unpause();
+      logger.music(`Unpaused queue in "${this.guildName}"`, 'resume');
+      return;
+    }
+
+    if (this.tracks.length === 0) {
+      logger.music(`Queue is empty for "${this.guildName}".`, 'info');
+      if (!this.is247) this.startIdleLeaveTimer();
+      return;
+    }
+
+    this.isProcessing = true;
+    try {
       this.currentTrack = this.tracks[0];
       await this.playTrack(this.currentTrack);
-    } catch (err) {
-      logger.error('Error in play():', err);
-      this.isProcessing = false;
-      this.handleTrackFinished(); // Try next
     } finally {
       this.isProcessing = false;
     }
   }
 
   private async playTrack(track: Track): Promise<void> {
-    if (!this.currentTrack) {
-      this.isProcessing = false;
-      return;
-    }
-    
-    try {
-      this.playbackDuration = 0;
-      logger.music(`Generating stream for: "${this.currentTrack.title}"`, 'play');
-      
-      const resource = await this.currentTrack.createAudioResource();
-      this.currentResource = resource;
-      
-      // Set volume
-      this.setVolume(this.volume);
-      
-      this.player.play(resource);
-      logger.success(`Now playing "${this.currentTrack.title}" in "${this.guildName}"`);
+    if (this.isDisconnecting) return;
 
-      // Prevent sending double messages for the same track
-      const now = Date.now();
-      if (this.isMessaging || (this.lastMessageTrackUrl === this.currentTrack.url && (now - this.lastMessageTime < 8000))) {
-        logger.info(`Suppressed double message for track: ${this.currentTrack.title}`);
+    this.cleanupActiveStream();
+    this.playbackDuration = 0;
+
+    try {
+      logger.music(`Generating stream for: "${track.title}"`, 'play');
+      const { resource, streamHandle, sourceUsed } = await track.createAudioResourceWithHandle();
+
+      // If queue was destroyed/stopped/skipped while resolving stream, immediately kill child processes
+      if (this.isDisconnecting || this.currentTrack !== track) {
+        streamHandle.kill();
         return;
       }
-      
-      this.isMessaging = true;
-      this.lastMessageTrackUrl = this.currentTrack.url;
-      this.lastMessageTime = now;
 
-      // Delete the old "now playing" message first
-      await this.setNowPlayingMessage(null);
+      this.activeStreamHandle = streamHandle;
+      this.currentResource = resource;
 
-      // Post the new "Now Playing" embed with control buttons
-      try {
-        const client = getBotClient();
-        if (client && this.textChannelId) {
-          const channel = client.channels.cache.get(this.textChannelId) || await client.channels.fetch(this.textChannelId).catch(() => null);
-          if (channel && channel.isTextBased()) {
-            const track = this.currentTrack;
-            const color = 0xFF0000;
+      this.setVolume(this.volume);
+      this.player.play(resource);
+      logger.success(`Now playing "${track.title}" [${sourceUsed.toUpperCase()}] in "${this.guildName}"`);
+      this.emitChange();
 
-            const embed = new EmbedBuilder()
-              .setColor(color)
-              .setAuthor({ 
-                name: '🎶 Đang phát ngay bây giờ', 
-                iconURL: track.requestedBy.avatarUrl 
-              })
-              .setTitle(track.title)
-              .setURL(track.url)
-              .setDescription(`⏱️ \`${track.durationString}\``)
-              .addFields(
-                { name: 'Yêu cầu bởi', value: `👤 ${track.requestedBy.username}`, inline: true },
-                { name: 'Nguồn', value: `🔌 ${track.source.toUpperCase()}`, inline: true }
-              );
-
-            if (track.thumbnail) {
-              embed.setThumbnail(track.thumbnail);
-            }
-
-            const row1 = new ActionRowBuilder<ButtonBuilder>()
-              .addComponents(
-                new ButtonBuilder().setCustomId('control_previous').setLabel('⏮️').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('control_pause_resume').setLabel('⏸️/▶️').setStyle(ButtonStyle.Primary),
-                new ButtonBuilder().setCustomId('control_skip').setLabel('⏭️').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('control_loop').setLabel('🔁').setStyle(ButtonStyle.Secondary)
-              );
-
-            const row2 = new ActionRowBuilder<ButtonBuilder>()
-              .addComponents(
-                new ButtonBuilder().setCustomId('control_volume_down').setLabel('🔉').setStyle(ButtonStyle.Secondary),
-                new ButtonBuilder().setCustomId('control_volume_up').setLabel('🔊').setStyle(ButtonStyle.Secondary)
-              );
-
-            const msg = await (channel as any).send({ embeds: [embed], components: [row1, row2] });
-            this.nowPlayingMessage = msg;
-          }
-        }
-      } catch (msgErr) {
-        logger.error('Failed to send Now Playing embed to channel:', msgErr);
-      } finally {
-        // Delay resetting isMessaging to prevent rapid fire messages
-        setTimeout(() => { this.isMessaging = false; }, 5000);
-      }
+      await this.sendNowPlayingEmbed(track, sourceUsed);
     } catch (err: any) {
-      logger.error(`Error initiating playback in "${this.guildName}":`, err);
+      if (this.isDisconnecting) return;
+
+      const reason = err?.message || String(err);
+      logger.error(`Playback failed for "${track.title}" in "${this.guildName}": ${reason}`);
+
+      this.cleanupActiveStream();
       this.isMessaging = false;
       this.lastMessageTrackUrl = null;
 
-      // If playing fails, shift and try next track after a delay
-      this.tracks.shift();
-      setTimeout(() => {
+      await this.notifyTextChannel(
+        `⚠️ Không thể phát **${track.title}**\n> Lý do: ${reason.slice(0, 300)}\nĐang tự động chuyển sang bài tiếp theo...`
+      );
+
+      // Remove failed track and advance cleanly without stalling the queue
+      if (this.tracks[0] === track) {
+        this.tracks.shift();
+      }
+      this.currentTrack = null;
+
+      if (this.errorAdvanceTimer) clearTimeout(this.errorAdvanceTimer);
+      this.errorAdvanceTimer = setTimeout(() => {
+        this.errorAdvanceTimer = undefined;
+        if (this.isDisconnecting) return;
         if (this.tracks.length > 0) {
-          this.play();
-        } else if (this.is247) {
-          logger.info(`Queue empty after error but 24/7 is on, staying in channel.`);
-          this.currentTrack = null;
-          this.currentResource = null;
-          this.isProcessing = false;
-        } else {
-          this.handleTrackFinished();
+          void this.play();
+        } else if (!this.is247) {
+          this.startIdleLeaveTimer();
         }
-      }, 3000);
+      }, 1000);
     }
   }
 
-  /**
-   * Handle transitions when a song completes
-   */
-  private async handleTrackFinished() {
-    if (!this.currentTrack) return;
-    
-    // Clear the now playing message
+  private async sendNowPlayingEmbed(track: Track, sourceUsed: string): Promise<void> {
+    const now = Date.now();
+    if (
+      this.isMessaging ||
+      (this.lastMessageTrackUrl === track.url && now - this.lastMessageTime < 8000)
+    ) {
+      return;
+    }
+
+    this.isMessaging = true;
+    this.lastMessageTrackUrl = track.url;
+    this.lastMessageTime = now;
+
+    await this.setNowPlayingMessage(null);
+
+    try {
+      const client = getBotClient();
+      if (client && this.textChannelId && !this.isDisconnecting) {
+        const channel =
+          client.channels.cache.get(this.textChannelId) ||
+          (await client.channels.fetch(this.textChannelId).catch(() => null));
+        if (channel && channel.isTextBased() && 'send' in channel) {
+          const sourceLabel =
+            sourceUsed === 'soundcloud' && track.source === 'youtube'
+              ? 'YOUTUBE → SOUNDCLOUD'
+              : sourceUsed.toUpperCase();
+
+          const embed = new EmbedBuilder()
+            .setColor(0xff0000)
+            .setAuthor({
+              name: '🎶 Đang phát ngay bây giờ',
+              iconURL: track.requestedBy.avatarUrl,
+            })
+            .setTitle(track.title)
+            .setURL(track.url)
+            .setDescription(`⏱️ \`${track.durationString}\``)
+            .addFields(
+              { name: 'Yêu cầu bởi', value: `👤 ${track.requestedBy.username}`, inline: true },
+              { name: 'Nguồn', value: `🔌 ${sourceLabel}`, inline: true }
+            );
+
+          if (track.thumbnail) {
+            embed.setThumbnail(track.thumbnail);
+          }
+
+          const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+            new ButtonBuilder().setCustomId('control_previous').setLabel('⏮️').setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId('control_pause_resume').setLabel('⏸️/▶️').setStyle(ButtonStyle.Primary),
+            new ButtonBuilder().setCustomId('control_skip').setLabel('⏭️').setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId('control_loop').setLabel('🔁').setStyle(ButtonStyle.Secondary)
+          );
+
+          const row2 = new ActionRowBuilder<ButtonBuilder>().addComponents(
+            new ButtonBuilder().setCustomId('control_volume_down').setLabel('🔉').setStyle(ButtonStyle.Secondary),
+            new ButtonBuilder().setCustomId('control_volume_up').setLabel('🔊').setStyle(ButtonStyle.Secondary)
+          );
+
+          const msg = await (channel as any).send({ embeds: [embed], components: [row1, row2] });
+          this.nowPlayingMessage = msg;
+        }
+      }
+    } catch (msgErr: any) {
+      logger.warn(`Failed to send Now Playing embed: ${msgErr?.message || msgErr}`, 'QUEUE');
+    } finally {
+      if (this.messagingResetTimer) clearTimeout(this.messagingResetTimer);
+      this.messagingResetTimer = setTimeout(() => {
+        this.isMessaging = false;
+        this.messagingResetTimer = undefined;
+      }, 5000);
+    }
+  }
+
+  private async handleTrackFinished(): Promise<void> {
+    if (this.isDisconnecting || !this.currentTrack) return;
+
+    this.cleanupActiveStream();
     await this.setNowPlayingMessage(null);
 
     if (this.isTransitioningPrevious) {
       this.isTransitioningPrevious = false;
-      this.lastMessageTrackUrl = null; // Force new message for previous track
-      this.play();
+      this.lastMessageTrackUrl = null;
+      await this.play();
       return;
     }
 
-    // Save to previous tracks
     this.previousTracks.push(this.currentTrack);
-    if (this.previousTracks.length > 20) this.previousTracks.shift();
+    if (this.previousTracks.length > MAX_PREVIOUS_TRACKS) {
+      this.previousTracks.shift();
+    }
 
     this.lastMessageTrackUrl = null;
 
     if (this.loopMode === 'track') {
-      // Re-play the same track
       logger.music(`Loop active (track): re-playing "${this.currentTrack.title}"`, 'loop');
       await this.play();
-    } else if (this.loopMode === 'queue') {
-      // Move current track to bottom of queue
+      return;
+    }
+
+    if (this.loopMode === 'queue') {
       const played = this.tracks.shift();
       if (played) this.tracks.push(played);
-      
+
       if (this.tracks.length > 0) {
         await this.play();
       } else {
         this.currentTrack = null;
-        this.currentResource = null;
         if (!this.is247) this.startIdleLeaveTimer();
       }
+      return;
+    }
+
+    this.tracks.shift();
+    if (this.tracks.length > 0) {
+      await this.play();
     } else {
-      // Normal: play next
-      this.tracks.shift();
-      
-      if (this.tracks.length > 0) {
-        await this.play();
-      } else {
-        // Queue truly ended
-        this.currentTrack = null;
-        this.currentResource = null;
-        logger.music(`Queue ended for "${this.guildName}".`, 'ended');
-        
-        // If 24/7 mode is false, set timer to leave channel in 2 minutes
-        if (!this.is247) {
-          logger.info(`Starting 2-minute idle leave timer for "${this.guildName}"`);
-          this.startIdleLeaveTimer();
-        }
+      this.currentTrack = null;
+      logger.music(`Queue ended for "${this.guildName}".`, 'ended');
+      if (!this.is247) {
+        logger.info(`Starting idle leave timer (${Math.round(config.idleLeaveMs / 1000)}s) for "${this.guildName}"`, 'QUEUE');
+        this.startIdleLeaveTimer();
       }
     }
   }
 
-  private idleTimer?: NodeJS.Timeout;
-
-  private startIdleLeaveTimer() {
+  private startIdleLeaveTimer(): void {
     this.clearIdleLeaveTimer();
     this.idleTimer = setTimeout(() => {
-      if (this.tracks.length === 0 && !this.currentTrack && !this.is247) {
+      this.idleTimer = undefined;
+      if (!this.isDisconnecting && this.tracks.length === 0 && !this.currentTrack && !this.is247) {
         logger.music(`Left voice channel due to inactivity in "${this.guildName}"`, 'idle_leave');
-        this.connection.destroy();
+        this.destroy();
       }
-    }, 120_000); // 2 minutes
+    }, config.idleLeaveMs);
   }
 
-  private clearIdleLeaveTimer() {
+  private clearIdleLeaveTimer(): void {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
@@ -395,149 +573,156 @@ export class GuildQueue {
   }
 
   /**
-   * Add a list of tracks to the queue. Automatically plays if nothing is playing.
+   * Single tracked timer for empty voice channel auto-leave (prevents duplicate timers on voiceStateUpdate).
    */
+  public scheduleEmptyChannelLeave(onTimeout: () => boolean): void {
+    if (this.emptyChannelTimer || this.is247 || this.isDisconnecting) return;
+    logger.music(
+      `Voice channel "${this.channelName}" is empty. Leaving in ${Math.round(config.emptyChannelLeaveMs / 1000)}s.`,
+      'idle'
+    );
+    this.emptyChannelTimer = setTimeout(() => {
+      this.emptyChannelTimer = undefined;
+      if (this.isDisconnecting || this.is247) return;
+      if (onTimeout()) {
+        logger.music(`Leaving empty voice channel "${this.channelName}".`, 'empty_leave');
+        this.destroy();
+      }
+    }, config.emptyChannelLeaveMs);
+  }
+
+  public cancelEmptyChannelLeave(): void {
+    if (this.emptyChannelTimer) {
+      clearTimeout(this.emptyChannelTimer);
+      this.emptyChannelTimer = undefined;
+    }
+  }
+
+  private emitChange(): void {
+    try {
+      this.onChange?.();
+    } catch {
+      // ignore
+    }
+  }
+
   public async addTracks(newTracks: Track[]): Promise<void> {
+    if (this.isDisconnecting) return;
     this.clearIdleLeaveTimer();
     this.tracks.push(...newTracks);
-    
+    this.emitChange();
+
     if (this.player.state.status === AudioPlayerStatus.Idle && !this.isProcessing) {
       await this.play();
     }
   }
 
-  /**
-   * Skips the current song
-   */
   public skip(): boolean {
     if (!this.currentTrack) return false;
     logger.music(`Skipping: "${this.currentTrack.title}"`, 'skip');
-    
-    // Stop the player; our idle/finish listener will trigger playing the next track
+    this.cleanupActiveStream();
     this.player.stop();
+    this.emitChange();
     return true;
   }
 
-  /**
-   * Pause song playback
-   */
   public pause(): boolean {
     if (this.player.state.status === AudioPlayerStatus.Paused) return false;
     this.player.pause();
-    logger.music(`Paused music playback in "${this.guildName}"`, 'pause');
+    logger.music(`Paused playback in "${this.guildName}"`, 'pause');
+    this.emitChange();
     return true;
   }
 
-  /**
-   * Resume song playback
-   */
   public resume(): boolean {
     if (this.player.state.status !== AudioPlayerStatus.Paused) return false;
     this.player.unpause();
-    logger.music(`Resumed music playback in "${this.guildName}"`, 'resume');
+    logger.music(`Resumed playback in "${this.guildName}"`, 'resume');
+    this.emitChange();
     return true;
   }
 
-  /**
-   * Previous track recovery
-   */
   public previous(): boolean {
     if (this.previousTracks.length === 0) return false;
     const lastTrack = this.previousTracks.pop();
     if (!lastTrack) return false;
 
     logger.music(`Re-playing previous track: "${lastTrack.title}"`, 'previous');
-    
     this.isTransitioningPrevious = true;
-    
-    // Put current track (if playing) back into queue at the second position
+
     if (this.currentTrack) {
       this.tracks.unshift(lastTrack, this.currentTrack);
     } else {
       this.tracks.unshift(lastTrack);
     }
 
-    this.player.stop(); // Stops current song, immediately runs the previous song
+    this.cleanupActiveStream();
+    this.player.stop();
+    this.emitChange();
     return true;
   }
 
-  /**
-   * Sets the volume (0 to 100)
-   */
   public setVolume(vol: number): void {
     this.volume = Math.max(0, Math.min(100, vol));
-    logger.music(`setVolume called with ${vol}%, currentResource.volume: ${!!this.currentResource?.volume}`, 'volume');
     if (this.currentResource?.volume) {
-      // AudioResource volume is scale 0-1, linear or logarithmic
       this.currentResource.volume.setVolume(this.volume / 100);
-      logger.music(`Volume set to ${this.volume}% in "${this.guildName}"`, 'volume');
     }
+    this.emitChange();
   }
 
-  /**
-   * Shuffles current queue tracks
-   */
   public shuffle(): void {
     if (this.tracks.length <= 1) return;
-    
-    // Keep first track intact (since it is the currently playing track in standard design)
-    // and shuffle the remainder
     const [playing, ...remaining] = this.tracks;
-    
     for (let i = remaining.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [remaining[i], remaining[j]] = [remaining[j], remaining[i]];
     }
-    
     this.tracks = [playing, ...remaining];
-    logger.music(`Shuffled music queue for "${this.guildName}"`, 'shuffle');
+    logger.music(`Shuffled queue for "${this.guildName}"`, 'shuffle');
+    this.emitChange();
   }
 
-  /**
-   * Remove a track at index (1-based index from the remaining queue list)
-   */
   public removeTrack(index: number): Track | null {
     if (index <= 0 || index >= this.tracks.length) return null;
     const removed = this.tracks.splice(index, 1)[0];
     if (removed) {
-      logger.music(`Removed track "${removed.title}" from queue index ${index} in "${this.guildName}"`, 'remove');
+      logger.music(`Removed "${removed.title}" at index ${index} in "${this.guildName}"`, 'remove');
+      this.emitChange();
     }
     return removed;
   }
 
-  /**
-   * Clear all tracks in the queue (except the current one)
-   */
   public clear(): void {
     if (this.tracks.length > 1) {
       this.tracks = this.currentTrack ? [this.currentTrack] : [];
-      logger.music(`Cleared music queue (except current song) in "${this.guildName}"`, 'clear');
+      logger.music(`Cleared queue (except current song) in "${this.guildName}"`, 'clear');
     } else {
       this.tracks = [];
     }
+    this.emitChange();
   }
 
-  /**
-   * Completely stop playback and reset state
-   */
   public stop(): void {
     logger.music(`Stopping playback and clearing queue in "${this.guildName}"`, 'stop');
+    if (this.errorAdvanceTimer) {
+      clearTimeout(this.errorAdvanceTimer);
+      this.errorAdvanceTimer = undefined;
+    }
     this.tracks = [];
     this.previousTracks = [];
     this.currentTrack = null;
-    this.currentResource = null;
     this.lastMessageTrackUrl = null;
+    this.cleanupActiveStream();
     this.player.stop();
-    this.clearIdleLeaveTimer();
+    if (!this.is247) this.startIdleLeaveTimer();
+    this.emitChange();
   }
 
-  /**
-   * Set 24/7 standby mode
-   */
   public set247(enable: boolean): void {
     this.is247 = enable;
     if (enable) {
       this.clearIdleLeaveTimer();
+      this.cancelEmptyChannelLeave();
       logger.music(`24/7 mode enabled in "${this.guildName}"`, '247');
     } else {
       logger.music(`24/7 mode disabled in "${this.guildName}"`, '247');
@@ -545,54 +730,67 @@ export class GuildQueue {
         this.startIdleLeaveTimer();
       }
     }
+    this.emitChange();
   }
 
-  /**
-   * Seek playback (Currently disabled after play-dl removal)
-   */
-  public async seek(seconds: number): Promise<boolean> {
-    logger.warn('Seek is currently disabled.');
+  public async seek(_seconds: number): Promise<boolean> {
+    logger.warn('Seek is not implemented on the live yt-dlp -> ffmpeg pipe.');
     return false;
   }
 
-  /**
-   * Cleanly tear down the player and voice connection
-   */
   public destroy(): void {
     if (this.isDisconnecting) return;
     this.isDisconnecting = true;
-    
+
     logger.music(`Destroying GuildQueue for "${this.guildName}"`, 'destroy');
     this.clearIdleLeaveTimer();
-    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-    if (this.playbackInterval) clearInterval(this.playbackInterval);
+    this.cancelEmptyChannelLeave();
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = undefined;
+    }
+    if (this.messagingResetTimer) {
+      clearTimeout(this.messagingResetTimer);
+      this.messagingResetTimer = undefined;
+    }
+    if (this.errorAdvanceTimer) {
+      clearTimeout(this.errorAdvanceTimer);
+      this.errorAdvanceTimer = undefined;
+    }
+    if (this.playbackInterval) {
+      clearInterval(this.playbackInterval);
+      this.playbackInterval = null;
+    }
+
     this.playbackDuration = 0;
-    
     this.tracks = [];
     this.previousTracks = [];
     this.currentTrack = null;
-    this.currentResource = null;
+
+    this.cleanupActiveStream();
 
     try {
-      this.player.stop();
-      this.player.removeAllListeners();
-    } catch {}
+      this.player.stop(true);
+      this.player.off(AudioPlayerStatus.Idle, this.handlePlayerIdle);
+      this.player.off('error', this.handlePlayerError);
+    } catch {
+      // ignore
+    }
 
+    this.unbindConnectionListeners(this.connection);
     try {
       if (this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
         this.connection.destroy();
       }
-      this.connection.removeAllListeners();
-    } catch {}
+    } catch {
+      // ignore
+    }
 
     if (this.onDestroy) {
       this.onDestroy();
     }
   }
 
-  /**
-   * Serialize Queue state for Web Panel APIs
-   */
   public getQueueState(): QueueState {
     return {
       guildId: this.guildId,

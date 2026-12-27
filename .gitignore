@@ -6,3 +6,12 @@ coverage/
 *.log
 .env*
 !.env.example
+cookies/
+cookies/*.txt
+*cookie*.txt
+src/cookies/
+app/applet/cookies/
+uploads/
+bin/
+*.cookie
+*.cookies.txt

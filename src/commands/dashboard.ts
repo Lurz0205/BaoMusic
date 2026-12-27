@@ -1,7 +1,8 @@
 import { SlashCommandBuilder, ChatInputCommandInteraction } from 'discord.js';
+import { config } from '../config/index.js';
 
 export async function execute(interaction: ChatInputCommandInteraction) {
-  const dashboardUrl = 'https://baomusic-4rk8.onrender.com';
+  const dashboardUrl = config.dashboardUrl || 'https://baomusic-4rk8.onrender.com';
   
   await interaction.reply({
     content: `🌐 **Bảng điều khiển Web của Bot:**\n${dashboardUrl}\n\n*Bạn có thể điều khiển nhạc, quản lý hàng đợi và cấu hình bot tại đây.*`,

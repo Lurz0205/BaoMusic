@@ -13,11 +13,11 @@ export const helpCommand = {
       .addFields(
         { 
           name: '🎤 Lệnh kết nối & hệ thống', 
-          value: '`join`: Mời bot vào phòng Voice của bạn.\n`leave`: Cho bot rời phòng Voice.\n`247`: Kích hoạt chế độ treo phòng 24/7.\n`ping`: Kiểm tra độ trễ mạng.\n`help`: Xem bảng hướng dẫn này.' 
+          value: '`join`: Mời bot vào phòng Voice của bạn.\n`leave`: Cho bot rời phòng Voice.\n`247`: Kích hoạt chế độ treo phòng 24/7.\n`dashboard`: Lấy link bảng điều khiển Web.\n`ping`: Kiểm tra độ trễ mạng.\n`help`: Xem bảng hướng dẫn này.' 
         },
         { 
           name: '🎶 Lệnh điều khiển nhạc', 
-          value: '`play`: Phát nhạc qua tên bài hát, link YT/Spotify/Soundcloud (hỗ trợ gợi ý tự động!).\n`pause`: Tạm dừng phát nhạc.\n`resume`: Tiếp tục phát nhạc.\n`skip`: Bỏ qua bài hát hiện tại.\n`previous`: Phát lại bài hát trước đó.\n`stop`: Dừng phát và xóa toàn bộ hàng đợi.' 
+          value: '`play`: Phát nhạc qua tên bài hát, link YT/Spotify/SoundCloud (hỗ trợ gợi ý tự động!).\n`pause`: Tạm dừng phát nhạc.\n`resume`: Tiếp tục phát nhạc.\n`skip`: Bỏ qua bài hát hiện tại.\n`stop`: Dừng phát và xóa toàn bộ hàng đợi.\n*(Nút ⏮️ trên thẻ Đang phát cho phép quay lại bài trước đó.)*' 
         },
         { 
           name: '📋 Quản lý hàng đợi (Queue)', 
