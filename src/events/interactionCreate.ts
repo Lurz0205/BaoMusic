@@ -19,14 +19,20 @@ export function registerInteractionCreateEvent(client: Client) {
           queue.skip();
           break;
         case 'control_pause_resume':
-          if (queue.player.state.status === 'playing') queue.pause();
-          else queue.resume();
+          if (
+            queue.player.state.status === 'playing' ||
+            queue.player.state.status === 'buffering'
+          ) {
+            queue.pause();
+          } else {
+            queue.resume();
+          }
           break;
         case 'control_previous':
           queue.previous();
           break;
         case 'control_volume_up':
-          queue.setVolume(Math.min(queue.volume + 10, 100));
+          queue.setVolume(Math.min(queue.volume + 10, 120));
           break;
         case 'control_volume_down':
           queue.setVolume(Math.max(queue.volume - 10, 0));
@@ -35,7 +41,7 @@ export function registerInteractionCreateEvent(client: Client) {
           const modes: ('off' | 'track' | 'queue')[] = ['off', 'track', 'queue'];
           const currentIndex = modes.indexOf(queue.loopMode);
           const nextIndex = (currentIndex + 1) % modes.length;
-          queue.loopMode = modes[nextIndex];
+          queue.setLoopMode(modes[nextIndex]);
           
           let modeViet = '';
           if (queue.loopMode === 'off') modeViet = 'Tắt lặp';

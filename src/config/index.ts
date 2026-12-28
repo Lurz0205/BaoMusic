@@ -106,6 +106,13 @@ export const config = {
   port: Math.max(1, parseInt(process.env.PORT || '3000', 10) || 3000),
   cookiePath: (process.env.YTDLP_COOKIES_PATH || process.env.COOKIE_PATH || 'cookies/cookie.txt').trim(),
   ytdlpProxy: (process.env.YTDLP_PROXY || process.env.YT_PROXY || '').trim(),
+  invidiousUrl: (process.env.INVIDIOUS_URL || '').trim().replace(/\/+$/, ''),
+  pipedApiUrl: (process.env.PIPED_API_URL || '').trim().replace(/\/+$/, ''),
+  cobaltApiUrl: (process.env.COBALT_API_URL || '').trim().replace(/\/+$/, ''),
+  audioSourcePriority:
+    (process.env.AUDIO_SOURCE_PRIORITY || 'youtube').trim().toLowerCase() === 'soundcloud'
+      ? ('soundcloud' as const)
+      : ('youtube' as const),
   ytdlpPathOverride: (process.env.YTDLP_PATH || '').trim(),
   ffmpegPathOverride: (process.env.FFMPEG_PATH || '').trim(),
   idleLeaveMs: Math.max(10_000, parseInt(process.env.IDLE_LEAVE_MS || '120000', 10) || 120_000),
@@ -265,5 +272,5 @@ export const config = {
 };
 
 logger.info(
-  `Config loaded | Env: ${config.environmentInfo.nodeEnv} (${config.environmentInfo.runtimeHost}) | Port: ${config.port} | Secrets: BOT_TOKEN=${config.secretsPresence.BOT_TOKEN}, CLIENT_ID=${config.secretsPresence.CLIENT_ID}, YTDLP_COOKIES_BASE64=${config.secretsPresence.YTDLP_COOKIES_BASE64} | Cookies: ${config.resolvedCookieSource.source} | Proxy: ${config.ytdlpProxy ? maskProxyUrl(config.ytdlpProxy) : 'none'} | Client ID: ${config.clientId || 'unset'}`
+  `Config loaded | Env: ${config.environmentInfo.nodeEnv} (${config.environmentInfo.runtimeHost}) | Port: ${config.port} | SourcePriority: ${config.audioSourcePriority} | Secrets: BOT_TOKEN=${config.secretsPresence.BOT_TOKEN}, CLIENT_ID=${config.secretsPresence.CLIENT_ID}, YTDLP_COOKIES_BASE64=${config.secretsPresence.YTDLP_COOKIES_BASE64} | Cookies: ${config.resolvedCookieSource.source} | Proxy: ${config.ytdlpProxy ? maskProxyUrl(config.ytdlpProxy) : 'none'} | AltYT: piped=${Boolean(config.pipedApiUrl)},invidious=${Boolean(config.invidiousUrl)},cobalt=${Boolean(config.cobaltApiUrl)} | Client ID: ${config.clientId || 'unset'}`
 );

@@ -18,7 +18,7 @@ import {
   AudioPlayerError,
 } from '@discordjs/voice';
 import { config } from '../config/index.js';
-import { AudioStreamHandle } from '../extractor/index.js';
+import { AudioStreamHandle, AudioStreamMeta } from '../extractor/index.js';
 import { QueueState } from '../types.js';
 import { logger } from '../utils/logger.js';
 import { getBotClient } from './bot-client.js';
@@ -42,6 +42,9 @@ export class GuildQueue {
 
   public loopMode: 'off' | 'track' | 'queue' = 'off';
   public volume = 100;
+  public bassBoostDb = 0;
+  public normalize = false;
+  public currentAudioMeta: AudioStreamMeta | null = null;
   public is247 = false;
   public voiceChannelId: string;
   public channelName = '';
@@ -287,6 +290,7 @@ export class GuildQueue {
         clearTimeout(this.reconnectTimeout);
         this.reconnectTimeout = undefined;
       }
+      this.emitChange();
       return;
     }
 
@@ -322,6 +326,18 @@ export class GuildQueue {
       this.activeStreamHandle = null;
     }
     this.currentResource = null;
+    this.currentAudioMeta = null;
+  }
+
+  private getVoiceChannelBitrateBps(): number | null {
+    try {
+      const client = getBotClient();
+      const guild = client?.guilds.cache.get(this.guildId);
+      const channel = guild?.channels.cache.get(this.voiceChannelId) as { bitrate?: number } | undefined;
+      return typeof channel?.bitrate === 'number' && channel.bitrate > 0 ? channel.bitrate : null;
+    } catch {
+      return null;
+    }
   }
 
   private async notifyTextChannel(content: string): Promise<void> {
@@ -351,21 +367,35 @@ export class GuildQueue {
   public async play(): Promise<void> {
     if (this.isDisconnecting || this.isProcessing) return;
 
-    if (this.player.state.status === AudioPlayerStatus.Paused) {
+    // Only treat Paused as "resume" when the SAME current track is still active.
+    // After stop(), currentTrack is null — even if the player lingered in Paused,
+    // we must force-stop and start the newly queued track instead of returning early!
+    if (
+      this.player.state.status === AudioPlayerStatus.Paused &&
+      this.currentTrack !== null &&
+      this.tracks[0] === this.currentTrack
+    ) {
       this.player.unpause();
       logger.music(`Unpaused queue in "${this.guildName}"`, 'resume');
+      this.emitChange();
       return;
     }
 
     if (this.tracks.length === 0) {
       logger.music(`Queue is empty for "${this.guildName}".`, 'info');
       if (!this.is247) this.startIdleLeaveTimer();
+      this.emitChange();
       return;
+    }
+
+    if (this.player.state.status === AudioPlayerStatus.Paused) {
+      this.player.stop(true);
     }
 
     this.isProcessing = true;
     try {
       this.currentTrack = this.tracks[0];
+      this.emitChange();
       await this.playTrack(this.currentTrack);
     } finally {
       this.isProcessing = false;
@@ -379,8 +409,14 @@ export class GuildQueue {
     this.playbackDuration = 0;
 
     try {
+      const channelBitrateBps = this.getVoiceChannelBitrateBps();
       logger.music(`Generating stream for: "${track.title}"`, 'play');
-      const { resource, streamHandle, sourceUsed } = await track.createAudioResourceWithHandle();
+      const { resource, streamHandle, sourceUsed, audioMeta } = await track.createAudioResourceWithHandle(0, {
+        volume: this.volume,
+        bassBoostDb: this.bassBoostDb,
+        normalize: this.normalize,
+        channelBitrateBps,
+      });
 
       // If queue was destroyed/stopped/skipped while resolving stream, immediately kill child processes
       if (this.isDisconnecting || this.currentTrack !== track) {
@@ -390,25 +426,33 @@ export class GuildQueue {
 
       this.activeStreamHandle = streamHandle;
       this.currentResource = resource;
+      this.currentAudioMeta = audioMeta;
 
       this.setVolume(this.volume);
       this.player.play(resource);
-      logger.success(`Now playing "${track.title}" [${sourceUsed.toUpperCase()}] in "${this.guildName}"`);
+      logger.success(`Now playing "${track.title}" [${sourceUsed.toUpperCase()} / ${audioMeta.mode}] in "${this.guildName}"`);
       this.emitChange();
 
       await this.sendNowPlayingEmbed(track, sourceUsed);
     } catch (err: any) {
       if (this.isDisconnecting) return;
 
-      const reason = err?.message || String(err);
-      logger.error(`Playback failed for "${track.title}" in "${this.guildName}": ${reason}`);
+      const rawReason = err?.message || String(err);
+      // Strip verbose yt-dlp wiki links so Discord does not generate a noisy FAQ preview card
+      const cleanReason = rawReason
+        .replace(/See\s+https?:\/\/\S+/gi, '')
+        .replace(/Use --cookies-from-browser or --cookies for the authentication\.?/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 260);
+      logger.error(`Playback failed for "${track.title}" in "${this.guildName}": ${rawReason}`);
 
       this.cleanupActiveStream();
       this.isMessaging = false;
       this.lastMessageTrackUrl = null;
 
       await this.notifyTextChannel(
-        `⚠️ Không thể phát **${track.title}**\n> Lý do: ${reason.slice(0, 300)}\nĐang tự động chuyển sang bài tiếp theo...`
+        `⚠️ Không thể phát **${track.title}**\n> Lý do: ${cleanReason}\nĐang tự động chuyển sang bài tiếp theo...`
       );
 
       // Remove failed track and advance cleanly without stalling the queue
@@ -416,6 +460,7 @@ export class GuildQueue {
         this.tracks.shift();
       }
       this.currentTrack = null;
+      this.emitChange();
 
       if (this.errorAdvanceTimer) clearTimeout(this.errorAdvanceTimer);
       this.errorAdvanceTimer = setTimeout(() => {
@@ -533,24 +578,30 @@ export class GuildQueue {
       if (played) this.tracks.push(played);
 
       if (this.tracks.length > 0) {
+        this.emitChange();
         await this.play();
       } else {
         this.currentTrack = null;
+        this.playbackDuration = 0;
         if (!this.is247) this.startIdleLeaveTimer();
+        this.emitChange();
       }
       return;
     }
 
     this.tracks.shift();
     if (this.tracks.length > 0) {
+      this.emitChange();
       await this.play();
     } else {
       this.currentTrack = null;
+      this.playbackDuration = 0;
       logger.music(`Queue ended for "${this.guildName}".`, 'ended');
       if (!this.is247) {
         logger.info(`Starting idle leave timer (${Math.round(config.idleLeaveMs / 1000)}s) for "${this.guildName}"`, 'QUEUE');
         this.startIdleLeaveTimer();
       }
+      this.emitChange();
     }
   }
 
@@ -612,7 +663,13 @@ export class GuildQueue {
     this.tracks.push(...newTracks);
     this.emitChange();
 
-    if (this.player.state.status === AudioPlayerStatus.Idle && !this.isProcessing) {
+    const status = this.player.state.status;
+    const needsStart =
+      status === AudioPlayerStatus.Idle ||
+      ((status === AudioPlayerStatus.Paused || status === AudioPlayerStatus.AutoPaused) &&
+        this.currentTrack === null);
+
+    if (needsStart && !this.isProcessing) {
       await this.play();
     }
   }
@@ -621,7 +678,7 @@ export class GuildQueue {
     if (!this.currentTrack) return false;
     logger.music(`Skipping: "${this.currentTrack.title}"`, 'skip');
     this.cleanupActiveStream();
-    this.player.stop();
+    this.player.stop(true);
     this.emitChange();
     return true;
   }
@@ -657,16 +714,32 @@ export class GuildQueue {
     }
 
     this.cleanupActiveStream();
-    this.player.stop();
+    this.player.stop(true);
     this.emitChange();
     return true;
   }
 
+  public setLoopMode(mode: 'off' | 'track' | 'queue'): void {
+    this.loopMode = mode;
+    this.emitChange();
+  }
+
   public setVolume(vol: number): void {
-    this.volume = Math.max(0, Math.min(100, vol));
+    this.volume = Math.max(0, Math.min(120, Math.round(vol)));
     if (this.currentResource?.volume) {
-      this.currentResource.volume.setVolume(this.volume / 100);
+      this.currentResource.volume.setVolumeLogarithmic(this.volume / 100);
     }
+    this.emitChange();
+  }
+
+  public setBassBoost(db: number): void {
+    const clean = Math.max(0, Math.min(6, Math.round(db)));
+    this.bassBoostDb = clean;
+    this.emitChange();
+  }
+
+  public setNormalize(enable: boolean): void {
+    this.normalize = Boolean(enable);
     this.emitChange();
   }
 
@@ -711,9 +784,14 @@ export class GuildQueue {
     this.tracks = [];
     this.previousTracks = [];
     this.currentTrack = null;
+    this.playbackDuration = 0;
+    this.isProcessing = false;
+    this.isTransitioningPrevious = false;
     this.lastMessageTrackUrl = null;
+    void this.setNowPlayingMessage(null);
     this.cleanupActiveStream();
-    this.player.stop();
+    // force=true ensures a Paused/Buffering AudioPlayer immediately returns to Idle
+    this.player.stop(true);
     if (!this.is247) this.startIdleLeaveTimer();
     this.emitChange();
   }
@@ -792,6 +870,7 @@ export class GuildQueue {
   }
 
   public getQueueState(): QueueState {
+    const channelBitrateBps = this.getVoiceChannelBitrateBps();
     return {
       guildId: this.guildId,
       guildName: this.guildName,
@@ -802,6 +881,11 @@ export class GuildQueue {
       isPaused: this.player.state.status === AudioPlayerStatus.Paused,
       loopMode: this.loopMode,
       volume: this.volume,
+      bassBoostDb: this.bassBoostDb,
+      normalize: this.normalize,
+      audioMode: this.currentAudioMeta?.mode || null,
+      audioMeta: this.currentAudioMeta,
+      channelBitrateKbps: channelBitrateBps ? Math.round(channelBitrateBps / 1000) : null,
       is247: this.is247,
       channelName: this.channelName,
       voiceChannelId: this.voiceChannelId,

@@ -103,6 +103,8 @@ export const playCommand = {
           voiceChannel.name,
           interaction.channelId || undefined
         );
+      } else if (interaction.channelId) {
+        queue.textChannelId = interaction.channelId;
       }
 
       // Resolve and create tracks from user input
@@ -118,7 +120,7 @@ export const playCommand = {
       }
 
       // Add songs to queue
-      queue.addTracks(tracks);
+      await queue.addTracks(tracks);
 
       if (tracks.length === 1) {
         const track = tracks[0];

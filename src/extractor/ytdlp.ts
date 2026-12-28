@@ -12,16 +12,38 @@ export function isYouTubeCooldownActive(): boolean {
   return Date.now() < youTube429CooldownUntil;
 }
 
-export function triggerYouTubeCooldown(durationMs = 60_000): void {
+export function triggerYouTubeCooldown(durationMs = 180_000, reason = 'rate-limit (429)'): void {
   youTube429CooldownUntil = Math.max(youTube429CooldownUntil, Date.now() + durationMs);
   logger.warn(
-    `[YTDLP] YouTube rate-limit (429) detected — bypassing YouTube scraping for ${Math.round(durationMs / 1000)}s and using fallback.`,
+    `[YTDLP] YouTube ${reason} detected — bypassing YouTube scraping for ${Math.round(durationMs / 1000)}s and using fallback.`,
     'YTDLP'
   );
 }
 
 export function isYouTubeUrl(url: string): boolean {
   return /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test(url.trim());
+}
+
+export function extractYouTubeVideoId(url: string): string | null {
+  try {
+    const parsed = new URL(url.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.split('/').filter(Boolean)[0];
+      return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
+      const v = parsed.searchParams.get('v');
+      if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if (parts.length >= 2 && ['shorts', 'embed', 'live', 'v'].includes(parts[0])) {
+        return /^[a-zA-Z0-9_-]{11}$/.test(parts[1]) ? parts[1] : null;
+      }
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return null;
 }
 
 export function isSpotifyUrl(url: string): boolean {
@@ -42,15 +64,65 @@ export function formatDuration(durationSec: number): string {
 
 export function cleanTitleForSearch(title: string): string {
   return title
-    .replace(/\(Official\s*(Music\s*)?(Video|Audio)\)/gi, '')
-    .replace(/\[Official\s*(Music\s*)?(Video|Audio)\]/gi, '')
+    .replace(/\(Official\s*(Music\s*)?(Video|Audio|M\/?V)\)/gi, '')
+    .replace(/\[Official\s*(Music\s*)?(Video|Audio|M\/?V)\]/gi, '')
     .replace(/\(Lyric(s)?\s*(Video)?\)/gi, '')
-    .replace(/\[MV\]/gi, '')
-    .replace(/\(4K\s*Remaster\)/gi, '')
-    .replace(/\|\s*(Official\s*)?(Music\s*)?(Video|Audio|Lyrics?|MV)\b/gi, '')
+    .replace(/\[Lyric(s)?\s*(Video)?\]/gi, '')
+    .replace(/\[(M\/?V|HD|4K|Audio)\]/gi, '')
+    .replace(/\((M\/?V|HD|4K(\s*Remaster)?|Audio|Visualizer)\)/gi, '')
+    .replace(/\|\s*(Official\s*)?(Music\s*)?(Video|Audio|Lyrics?|M\/?V|Visualizer)\b.*$/gi, '')
     .replace(/\|/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Generates up to 3 progressive SoundCloud search queries from a noisy YouTube title.
+ * Example: "Món quà - Thỏ Da LAB ft. Hoàng Tôn, OSAD (Lyrics Video)"
+ * -> ["Món quà - Thỏ Da LAB ft. Hoàng Tôn, OSAD", "Món quà - Thỏ Da LAB", "Món quà"]
+ */
+export function buildSoundCloudFallbackQueries(title: string): string[] {
+  const base = cleanTitleForSearch(title);
+  if (!base) return [];
+
+  const seen = new Set<string>();
+  const queries: string[] = [];
+  const push = (q: string) => {
+    const cleaned = q.replace(/[\s-]+$/, '').replace(/^[\s-]+/, '').replace(/\s+/g, ' ').trim();
+    if (!cleaned || cleaned.length < 3) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    queries.push(cleaned);
+  };
+
+  // 1. Full cleaned title
+  push(base);
+
+  // 2. Strip featuring / collab tails (ft., feat., x ..., comma-separated artists)
+  const noFeat = base
+    .replace(/\s+(ft\.?|feat\.?|featuring)\s+.+$/i, '')
+    .replace(/\s+[x×]\s+.+$/i, '')
+    .trim();
+  if (noFeat && noFeat !== base) {
+    push(noFeat);
+  }
+
+  // 3. Core song title before separator (if reasonably descriptive)
+  const sepSource = noFeat || base;
+  const parts = sepSource.split(/\s+[-–—]\s+/);
+  if (parts.length >= 2) {
+    const first = parts[0].trim();
+    if (first.length >= 4) {
+      push(first);
+    }
+    const noDash = sepSource.replace(/\s+[-–—]\s+/g, ' ').trim();
+    if (noDash.length >= 4) {
+      push(noDash);
+    }
+  }
+
+  return queries.slice(0, 3);
 }
 
 export interface BuildYtDlpArgsOptions {
@@ -113,8 +185,12 @@ export async function runYtDlp(args: string[], timeoutMs = 20_000): Promise<stri
 
         if (stderrText) {
           const classified = classifyYtDlpError(stderrText);
-          if (classified.category === 'BOT_OR_IP_BLOCK' && /429|too many requests/i.test(stderrText)) {
-            triggerYouTubeCooldown();
+          if (classified.category === 'BOT_OR_IP_BLOCK') {
+            if (/429|too many requests/i.test(stderrText)) {
+              triggerYouTubeCooldown(180_000, 'rate-limit (429)');
+            } else if (args.includes('--cookies')) {
+              triggerYouTubeCooldown(180_000, 'cookie bot/IP block');
+            }
           }
           if (error) {
             logger.warn(`[YTDLP][${classified.category}] ${classified.summary}\n${stderrText}`, 'YTDLP');
@@ -238,7 +314,7 @@ export async function searchMedia(query: string, limit = 5): Promise<MediaMetada
       try {
         const args = await buildYtDlpArgs(
           [`ytsearch${limit}:${cleanQuery}`, '--flat-playlist', '--dump-json', '--no-warnings'],
-          { useCookies: config.hasCookies }
+          { useCookies: false }
         );
         const output = await runYtDlp(args, 15_000);
         const parsed = parseJsonLinesMetadata(output, '', limit);

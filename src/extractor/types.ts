@@ -23,10 +23,37 @@ export interface ClassifiedYtDlpError {
   summary: string;
 }
 
+export type AudioPipelineMode =
+  | 'passthrough-opus'
+  | 'ffmpeg-libopus'
+  | 'ffmpeg-raw-pcm';
+
+export interface AudioFilterOptions {
+  volume?: number; // 0-120 (default 100)
+  bassBoostDb?: number; // 0-6 dB (default 0)
+  normalize?: boolean; // optional 1-pass loudnorm (default false)
+  channelBitrateBps?: number | null; // Discord voice channel bitrate
+}
+
+export interface AudioStreamMeta {
+  sourceLabel: 'yt' | 'sc' | 'direct';
+  formatId: string;
+  acodec: string;
+  ext: string;
+  abr: number | null;
+  asr: number | null;
+  mode: AudioPipelineMode;
+  encoder: string;
+  bitrateKbps: number;
+  filterSummary: string;
+  channelBitrateKbps: number | null;
+}
+
 export interface AudioStreamHandle {
   stream: Readable;
   inputType: StreamType;
   sourceUsed: 'youtube' | 'soundcloud' | 'direct';
+  meta: AudioStreamMeta;
   kill: () => void;
 }
 

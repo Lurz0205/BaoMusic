@@ -12,7 +12,13 @@ import {
   getYtDlpVersion,
   logStartupDiagnostics,
 } from './src/extractor/index.js';
-import { startBot, stopBot, getBotStatus, getBotClient } from './src/music/bot-client.js';
+import {
+  startBot,
+  stopBot,
+  getBotStatus,
+  getBotClient,
+  setBotStateChangeListener,
+} from './src/music/bot-client.js';
 import { getLastVoiceEvent } from './src/music/voice-diagnostics.js';
 import { playerManager } from './src/music/PlayerManager.js';
 import { registerHealthRoutes } from './src/server/health.js';
@@ -85,6 +91,7 @@ async function bootstrap() {
 
   const syncHub = createSyncHub(getSnapshot);
   const unsubscribeQueues = playerManager.subscribe(() => syncHub.broadcast('queue'));
+  setBotStateChangeListener(() => syncHub.broadcast('discord'));
 
   // --- Lightweight Health Endpoint (registered first) ---
   registerHealthRoutes(app);
@@ -334,13 +341,37 @@ async function bootstrap() {
         const vol = parseInt(String(value), 10);
         if (!Number.isNaN(vol)) {
           queue.setVolume(vol);
-          return res.json({ success: true, message: `Đã đổi âm lượng thành ${vol}%` });
+          return res.json({
+            success: true,
+            message: `Đã đặt âm lượng ${queue.volume}%${queue.currentResource?.volume ? '' : ' (áp dụng từ bài tiếp theo để giữ Opus passthrough sạch tiếng)'}`,
+          });
         }
+      }
+      if (action === 'bassboost') {
+        const db = parseInt(String(value), 10);
+        if (!Number.isNaN(db)) {
+          queue.setBassBoost(db);
+          return res.json({
+            success: true,
+            message:
+              queue.bassBoostDb > 0
+                ? `Đã bật Bass +${queue.bassBoostDb}dB (kèm pre-gain & alimiter, áp dụng từ bài tiếp theo).`
+                : 'Đã tắt Bass Boost (áp dụng từ bài tiếp theo).',
+          });
+        }
+      }
+      if (action === 'normalize') {
+        queue.setNormalize(Boolean(value));
+        return res.json({
+          success: true,
+          message: queue.normalize
+            ? 'Đã bật chuẩn hóa âm lượng (loudnorm, áp dụng từ bài tiếp theo).'
+            : 'Đã tắt chuẩn hóa âm lượng (áp dụng từ bài tiếp theo).',
+        });
       }
       if (action === 'loop') {
         if (value === 'off' || value === 'track' || value === 'queue') {
-          queue.loopMode = value;
-          syncHub.broadcast('loop');
+          queue.setLoopMode(value);
           return res.json({ success: true, message: `Đã đổi chế độ lặp thành ${value.toUpperCase()}` });
         }
       }
@@ -496,6 +527,7 @@ async function bootstrap() {
     shuttingDown = true;
     logger.info(`Received ${signal}. Shutting down gracefully...`);
     unsubscribeQueues();
+    setBotStateChangeListener(null);
     syncHub.closeAll();
     try {
       await stopBot();

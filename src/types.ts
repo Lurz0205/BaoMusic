@@ -15,6 +15,20 @@ export interface TrackData {
   source: 'youtube' | 'unknown' | 'spotify' | 'soundcloud';
 }
 
+export interface QueueAudioMeta {
+  sourceLabel: 'yt' | 'sc' | 'direct';
+  formatId: string;
+  acodec: string;
+  ext: string;
+  abr: number | null;
+  asr: number | null;
+  mode: 'passthrough-opus' | 'ffmpeg-libopus' | 'ffmpeg-raw-pcm';
+  encoder: string;
+  bitrateKbps: number;
+  filterSummary: string;
+  channelBitrateKbps: number | null;
+}
+
 export interface QueueState {
   guildId: string;
   guildName: string;
@@ -25,6 +39,11 @@ export interface QueueState {
   isPaused: boolean;
   loopMode: 'off' | 'track' | 'queue';
   volume: number;
+  bassBoostDb: number;
+  normalize: boolean;
+  audioMode: QueueAudioMeta['mode'] | null;
+  audioMeta: QueueAudioMeta | null;
+  channelBitrateKbps: number | null;
   is247: boolean;
   channelName: string | null;
   voiceChannelId: string | null;

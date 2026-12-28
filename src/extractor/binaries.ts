@@ -37,10 +37,22 @@ function findOnPath(command: string): Promise<string | null> {
   });
 }
 
-function execVersion(binaryPath: string, args: string[]): Promise<string> {
+function getSafeRequire(): NodeRequire {
+  if (typeof require === 'function') {
+    return require;
+  }
+  const url = typeof import.meta !== 'undefined' ? import.meta.url : undefined;
+  return createRequire(url || path.join(process.cwd(), 'package.json'));
+}
+
+function execVersion(binaryPath: string, args: string[], timeoutMs = 20_000): Promise<string> {
   return new Promise((resolve) => {
-    execFile(binaryPath, args, { timeout: 5000 }, (err, stdout, stderr) => {
+    execFile(binaryPath, args, { timeout: timeoutMs }, (err, stdout, stderr) => {
       if (err && !stdout) {
+        logger.warn(
+          `Version check failed for ${binaryPath} ${args.join(' ')}: ${(stderr || err.message).trim().split('\n')[0]}`,
+          'DIAG'
+        );
         return resolve('Unknown');
       }
       const line = (stdout || stderr || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
@@ -203,6 +215,46 @@ export async function getYtDlpVersion(): Promise<string> {
   return execVersion(bin, ['--version']);
 }
 
+let cachedLibopusAvailable: boolean | null = null;
+
+/**
+ * Checks whether the resolved ffmpeg binary includes the native libopus encoder.
+ */
+export async function hasFfmpegLibopus(): Promise<boolean> {
+  if (cachedLibopusAvailable !== null) return cachedLibopusAvailable;
+  const bin = await resolveFfmpegBinary();
+  if (!bin) {
+    cachedLibopusAvailable = false;
+    return false;
+  }
+  return new Promise((resolve) => {
+    execFile(bin, ['-hide_banner', '-encoders'], { timeout: 5000 }, (_err, stdout, stderr) => {
+      const text = `${stdout || ''}\n${stderr || ''}`;
+      cachedLibopusAvailable = /\blibopus\b/.test(text);
+      resolve(cachedLibopusAvailable);
+    });
+  });
+}
+
+/**
+ * Detects which JS/native Opus encoder package @discordjs/voice would use if PCM encoding is needed.
+ */
+export function detectOpusEncoder(): string {
+  const req = getSafeRequire();
+  try {
+    req.resolve('@discordjs/opus');
+    return '@discordjs/opus';
+  } catch {
+    // not installed
+  }
+  try {
+    req.resolve('opusscript');
+    return 'opusscript';
+  } catch {
+    return 'none';
+  }
+}
+
 export async function getFfmpegVersion(): Promise<string> {
   const bin = await resolveFfmpegBinary();
   if (!bin) return 'Not found';
@@ -215,7 +267,7 @@ export async function getFfmpegVersion(): Promise<string> {
 export function checkDaveSupport(): DaveSupportStatus {
   if (cachedDaveStatus) return cachedDaveStatus;
   try {
-    const req = createRequire(import.meta.url);
+    const req = getSafeRequire();
     const davey = req('@snazzah/davey');
     const pkg = req('@snazzah/davey/package.json');
     cachedDaveStatus = {
@@ -223,7 +275,8 @@ export function checkDaveSupport(): DaveSupportStatus {
       version: pkg?.version || null,
       protocolVersion: typeof davey?.DAVE_PROTOCOL_VERSION === 'number' ? davey.DAVE_PROTOCOL_VERSION : null,
     };
-  } catch {
+  } catch (err: any) {
+    logger.warn(`DAVE check failed: ${err?.message || err}`, 'DIAG');
     cachedDaveStatus = {
       loaded: false,
       version: null,
@@ -235,7 +288,7 @@ export function checkDaveSupport(): DaveSupportStatus {
 
 function readPackageVersion(pkgName: string): string | null {
   try {
-    const req = createRequire(import.meta.url);
+    const req = getSafeRequire();
     const pkg = req(`${pkgName}/package.json`) as { version?: string };
     return pkg?.version || null;
   } catch {

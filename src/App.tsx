@@ -331,6 +331,7 @@ export default function App() {
         if (closed) return;
         setSyncMode('sse');
         stopPolling();
+        void fetchSnapshot();
       };
 
       source.onerror = () => {
@@ -341,6 +342,13 @@ export default function App() {
     } catch {
       startPolling();
     }
+
+    const handleVisibilityChange = () => {
+      if (closed || document.visibilityState !== 'visible') return;
+      void fetchSnapshot();
+      void fetchSettingsMeta();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     // Safety refresh every 20s even when SSE is healthy (keeps settings fresh)
     const metaTimer = window.setInterval(() => {
@@ -364,6 +372,7 @@ export default function App() {
       closed = true;
       source?.close();
       stopPolling();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.clearInterval(metaTimer);
       window.clearInterval(clockTimer);
     };
@@ -639,17 +648,40 @@ export default function App() {
             >
               BaoMusic
             </button>
-            <span
-              className={`px-2 py-0.5 text-[11px] font-mono rounded border whitespace-nowrap ${
-                envBadge.tone === 'prod'
-                  ? 'border-[#22c55e]/50 text-[#22c55e] bg-[#14171c]'
-                  : envBadge.tone === 'remote'
-                    ? 'border-[#f59e0b]/50 text-[#f59e0b] bg-[#14171c]'
-                    : 'border-[#3b82f6]/50 text-[#93c5fd] bg-[#14171c]'
-              }`}
-            >
-              {envBadge.label}
-            </span>
+            {isRenderHost() && !apiBase ? (
+              <span className="px-2 py-0.5 text-[11px] font-mono rounded border border-[#22c55e]/50 text-[#22c55e] bg-[#14171c] whitespace-nowrap">
+                {envBadge.label}
+              </span>
+            ) : (
+              <div
+                role="group"
+                aria-label="Chuyển môi trường backend"
+                className="inline-flex items-center p-0.5 rounded border border-[#252a33] bg-[#14171c]"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleSaveBackend('')}
+                  className={`px-2 py-0.5 text-[11px] font-mono rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                    !apiBase
+                      ? 'bg-[#3b82f6]/20 text-[#93c5fd]'
+                      : 'text-[#9aa3b2] hover:text-[#f1f3f5]'
+                  }`}
+                >
+                  DEV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveBackend(DEFAULT_RENDER_URL)}
+                  className={`px-2 py-0.5 text-[11px] font-mono rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
+                    apiBase === DEFAULT_RENDER_URL
+                      ? 'bg-[#f59e0b]/20 text-[#fbbf24]'
+                      : 'text-[#9aa3b2] hover:text-[#f1f3f5]'
+                  }`}
+                >
+                  Render
+                </button>
+              </div>
+            )}
           </div>
 
           <nav className="flex items-center gap-6" aria-label="Điều hướng chính">
@@ -949,9 +981,66 @@ export default function App() {
                               <span>
                                 {room.isPaused ? 'Tạm dừng' : room.isPlaying ? 'Đang phát' : 'Chờ'}
                               </span>
+                              {room.audioMode && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span
+                                    className={`font-mono ${
+                                      room.audioMode === 'passthrough-opus'
+                                        ? 'text-[#22c55e]'
+                                        : 'text-[#93c5fd]'
+                                    }`}
+                                  >
+                                    {room.audioMode === 'passthrough-opus'
+                                      ? 'Opus Gốc (Sạch nhất)'
+                                      : room.audioMode === 'ffmpeg-libopus'
+                                        ? 'FFmpeg Re-encode (libopus)'
+                                        : 'FFmpeg Raw PCM'}
+                                  </span>
+                                </>
+                              )}
+                              {room.audioMeta && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono text-[#707a8a]">
+                                    {room.audioMeta.formatId} · {room.audioMeta.acodec}
+                                    {room.audioMeta.asr ? ` · ${Math.round(room.audioMeta.asr / 1000)}kHz` : ''}
+                                    {room.channelBitrateKbps ? ` · ch ${room.channelBitrateKbps}kbps` : ''}
+                                  </span>
+                                </>
+                              )}
                             </div>
 
-                            <div className="flex items-center gap-3">
+                            <div className="flex flex-wrap items-center gap-3">
+                              <label className="inline-flex items-center gap-2 text-xs text-[#9aa3b2]">
+                                <span>Bass</span>
+                                <select
+                                  value={room.bassBoostDb ?? 0}
+                                  onChange={(e) =>
+                                    handleControl(room.guildId, 'bassboost', Number(e.target.value))
+                                  }
+                                  className="h-8 bg-[#1a1e25] border border-[#252a33] rounded px-2 text-xs text-[#f1f3f5]"
+                                >
+                                  <option value={0}>Tắt</option>
+                                  <option value={3}>+3 dB</option>
+                                  <option value={6}>+6 dB</option>
+                                </select>
+                              </label>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleControl(room.guildId, 'normalize', !room.normalize)
+                                }
+                                className={`h-8 px-3 rounded text-xs font-medium border transition-colors whitespace-nowrap cursor-pointer ${
+                                  room.normalize
+                                    ? 'bg-[#3b82f6] border-[#3b82f6] text-white'
+                                    : 'bg-[#1a1e25] border-[#252a33] text-[#9aa3b2] hover:text-[#f1f3f5]'
+                                }`}
+                              >
+                                Chuẩn hóa: {room.normalize ? 'Bật' : 'Tắt'}
+                              </button>
+
                               <label className="inline-flex items-center gap-2 text-xs text-[#9aa3b2]">
                                 <span>Lặp</span>
                                 <select
@@ -1082,22 +1171,35 @@ export default function App() {
                               </button>
                             </div>
 
-                            <div className="flex items-center gap-3">
-                              <Volume2 className="w-4 h-4 text-[#9aa3b2]" aria-hidden="true" />
-                              <input
-                                type="range"
-                                min={0}
-                                max={100}
-                                value={room.volume}
-                                onChange={(e) =>
-                                  handleControl(room.guildId, 'volume', Number(e.target.value))
-                                }
-                                className="w-28 accent-[#3b82f6] cursor-pointer"
-                                aria-label="Âm lượng"
-                              />
-                              <span className="w-10 text-right text-xs font-mono tabular-nums text-[#9aa3b2]">
-                                {room.volume}%
-                              </span>
+                            <div className="flex flex-col items-end gap-1">
+                              <div className="flex items-center gap-3">
+                                <Volume2 className="w-4 h-4 text-[#9aa3b2]" aria-hidden="true" />
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={120}
+                                  value={room.volume}
+                                  onChange={(e) =>
+                                    handleControl(room.guildId, 'volume', Number(e.target.value))
+                                  }
+                                  className="w-28 accent-[#3b82f6] cursor-pointer"
+                                  aria-label="Âm lượng"
+                                />
+                                <span
+                                  className={`w-11 text-right text-xs font-mono tabular-nums ${
+                                    room.volume > 100 ? 'text-[#f59e0b]' : 'text-[#9aa3b2]'
+                                  }`}
+                                >
+                                  {room.volume}%
+                                </span>
+                              </div>
+                              {(room.volume !== 100 || (room.bassBoostDb ?? 0) > 0 || room.normalize) && (
+                                <span className="text-[11px] text-[#707a8a]">
+                                  {room.volume > 100
+                                    ? 'Qua alimiter chống vỡ tiếng · khuyến nghị 80–100%'
+                                    : 'Đổi filter/volume chuyển sang FFmpeg Re-encode từ bài sau'}
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1507,7 +1609,11 @@ export default function App() {
                     { name: 'CLIENT_ID', desc: 'Application ID của bot (bắt buộc)' },
                     { name: 'PORT', desc: 'Cổng HTTP (Render tự cấp, mặc định 3000)' },
                     { name: 'YTDLP_COOKIES_BASE64', desc: 'Cookies YouTube mã hóa base64' },
-                    { name: 'YTDLP_PROXY', desc: 'Proxy tùy chọn cho yt-dlp' },
+                    { name: 'YTDLP_PROXY', desc: 'Proxy residential/ISP tùy chọn cho yt-dlp' },
+                    { name: 'AUDIO_SOURCE_PRIORITY', desc: 'youtube (mặc định) hoặc soundcloud (tránh đốt cookies)' },
+                    { name: 'PIPED_API_URL', desc: 'Endpoint Piped tự host tùy chọn để lấy audio YouTube' },
+                    { name: 'INVIDIOUS_URL', desc: 'Endpoint Invidious tự host tùy chọn để lấy audio YouTube' },
+                    { name: 'COBALT_API_URL', desc: 'Endpoint Cobalt tự host tùy chọn để lấy audio YouTube' },
                     { name: 'DASHBOARD_URL', desc: 'URL trả về cho lệnh /dashboard' },
                     { name: 'DASHBOARD_ALLOWED_ORIGINS', desc: 'Origin bổ sung được phép CORS' },
                     { name: 'DASHBOARD_API_KEY', desc: 'Khóa bảo vệ các API điều khiển (tùy chọn)' },

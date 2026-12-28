@@ -6,8 +6,23 @@ import { logger } from '../utils/logger.js';
 import { BotStatus } from '../types.js';
 import { playerManager } from './PlayerManager.js';
 
+type BotStateChangeListener = () => void;
+
 let clientInstance: Client | null = null;
 let botStartTime = 0;
+let botStateChangeListener: BotStateChangeListener | null = null;
+
+export function setBotStateChangeListener(listener: BotStateChangeListener | null): void {
+  botStateChangeListener = listener;
+}
+
+function notifyBotStateChange(): void {
+  try {
+    botStateChangeListener?.();
+  } catch {
+    // ignore listener error
+  }
+}
 
 export function getBotClient(): Client | null {
   return clientInstance;
@@ -42,14 +57,25 @@ export async function startBot(): Promise<boolean> {
     client.on('warn', (msg) => {
       logger.warn(`[DISCORD] ${msg}`, 'DISCORD');
     });
+    client.on('ready', () => {
+      notifyBotStateChange();
+    });
+    client.on('guildCreate', () => {
+      notifyBotStateChange();
+    });
+    client.on('guildDelete', () => {
+      notifyBotStateChange();
+    });
     client.on('shardDisconnect', (event, shardId) => {
       logger.warn(
         `[DISCORD] Shard ${shardId} disconnected | code=${event.code} | reason=${event.reason || 'none'}`,
         'DISCORD'
       );
+      notifyBotStateChange();
     });
     client.on('shardReconnecting', (shardId) => {
       logger.info(`[DISCORD] Shard ${shardId} reconnecting...`, 'DISCORD');
+      notifyBotStateChange();
     });
     client.on('shardError', (err, shardId) => {
       logger.error(`[DISCORD] Shard ${shardId} error: ${err.message}`, err, 'DISCORD');
@@ -63,6 +89,7 @@ export async function startBot(): Promise<boolean> {
     clientInstance = client;
     botStartTime = Math.floor(Date.now() / 1000);
     logger.success('Discord Bot client connected and running!');
+    notifyBotStateChange();
     return true;
   } catch (err: any) {
     logger.error('Failed to login or start Discord Bot client:', err);
@@ -82,6 +109,7 @@ export async function stopBot(): Promise<void> {
     }
     clientInstance = null;
     botStartTime = 0;
+    notifyBotStateChange();
     logger.info('Discord Bot Client stopped.');
   }
 }

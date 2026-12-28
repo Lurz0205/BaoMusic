@@ -1,8 +1,10 @@
-import { createAudioResource, AudioResource } from '@discordjs/voice';
+import { createAudioResource, AudioResource, StreamType } from '@discordjs/voice';
 import { TrackData } from '../types.js';
 import { logger } from '../utils/logger.js';
 import {
+  AudioFilterOptions,
   AudioStreamHandle,
+  AudioStreamMeta,
   createAudioStream,
   ExtractorError,
   searchMedia,
@@ -13,6 +15,7 @@ export interface ResolvedAudioResource {
   resource: AudioResource<Track>;
   streamHandle: AudioStreamHandle;
   sourceUsed: AudioStreamHandle['sourceUsed'];
+  audioMeta: AudioStreamMeta;
 }
 
 export class Track implements TrackData {
@@ -41,7 +44,10 @@ export class Track implements TrackData {
    * Resolves an AudioResource AND returns the underlying AudioStreamHandle so GuildQueue
    * can deterministically kill yt-dlp & ffmpeg child processes on skip/stop/disconnect.
    */
-  public async createAudioResourceWithHandle(retryCount = 0): Promise<ResolvedAudioResource> {
+  public async createAudioResourceWithHandle(
+    retryCount = 0,
+    filterOptions: AudioFilterOptions | number = 100
+  ): Promise<ResolvedAudioResource> {
     try {
       let playUrl = this.url;
 
@@ -58,18 +64,24 @@ export class Track implements TrackData {
       }
 
       logger.info(`Creating audio stream for: "${this.title}" (${playUrl})`, 'QUEUE');
-      const streamHandle = await createAudioStream(playUrl, this.title);
+      const streamHandle = await createAudioStream(playUrl, this.title, filterOptions);
 
+      // Disable inlineVolume for Opus passthrough streams so @discordjs/voice avoids
+      // pure-JS VolumeTransformer + opusscript re-encoding (zero crackling & minimal CPU).
+      const isOpusPassthrough =
+        streamHandle.inputType === StreamType.OggOpus ||
+        streamHandle.inputType === StreamType.WebmOpus;
       const resource = createAudioResource(streamHandle.stream, {
         inputType: streamHandle.inputType,
         metadata: this,
-        inlineVolume: true,
+        inlineVolume: !isOpusPassthrough,
       });
 
       return {
         resource,
         streamHandle,
         sourceUsed: streamHandle.sourceUsed,
+        audioMeta: streamHandle.meta,
       };
     } catch (err: any) {
       // Only retry once on transient network/timeout errors (bot blocks & extraction errors already used fallback)
@@ -82,7 +94,7 @@ export class Track implements TrackData {
 
       if (isTransient && retryCount < 1) {
         await new Promise((r) => setTimeout(r, 1000));
-        return this.createAudioResourceWithHandle(retryCount + 1);
+        return this.createAudioResourceWithHandle(retryCount + 1, filterOptions);
       }
       throw err;
     }
