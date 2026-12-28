@@ -170,7 +170,40 @@ export class Track implements TrackData {
       logger.warn(`[NODELINK] Resolve exception for "${cleanInput}": ${nodeLinkError}`, 'NODELINK');
     }
 
-    // 2. Fallback for Spotify URLs using Spotify Web API metadata (lazy-resolved on NodeLink before play)
+    // 2. Fallback for blocked YouTube URLs: fetch title via public oEmbed API and resolve on SoundCloud via NodeLink
+    const isYouTubeUrl = /(?:youtube\.com|youtu\.be)/i.test(cleanInput);
+    if (isYouTubeUrl) {
+      const oembedTitle = await Track.fetchYouTubeOEmbedTitle(cleanInput);
+      if (oembedTitle) {
+        logger.info(
+          `[NODELINK] YouTube URL blocked/failed; trying SoundCloud fallback for "${oembedTitle}"...`,
+          'NODELINK'
+        );
+        try {
+          const scResult = await resolveWithNodeLink(oembedTitle, {
+            allowFallbackSearch: false,
+            forcePrefix: 'scsearch',
+          });
+          if (scResult.loadType === LoadType.TRACK) {
+            return {
+              tracks: [Track.fromShoukakuTrack(scResult.data, requestedBy)],
+            };
+          }
+          if (scResult.loadType === LoadType.SEARCH && scResult.data.length > 0) {
+            return {
+              tracks: [Track.fromShoukakuTrack(scResult.data[0], requestedBy)],
+            };
+          }
+        } catch (scErr: any) {
+          logger.warn(
+            `[NODELINK] SoundCloud fallback failed for "${oembedTitle}": ${scErr?.message || scErr}`,
+            'NODELINK'
+          );
+        }
+      }
+    }
+
+    // 3. Fallback for Spotify URLs using Spotify Web API metadata (lazy-resolved on NodeLink before play)
     if (SpotifyUtils.isSpotifyUrl(cleanInput)) {
       if (cleanInput.includes('/track/')) {
         const info = await SpotifyUtils.getTrackInfo(cleanInput);
@@ -241,5 +274,22 @@ export class Track implements TrackData {
     }
 
     return { tracks: [] };
+  }
+
+  private static async fetchYouTubeOEmbedTitle(url: string): Promise<string | null> {
+    try {
+      const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+      const res = await fetch(endpoint, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { title?: string; author_name?: string };
+      const title = (data.title || '').trim();
+      if (!title) return null;
+      const author = (data.author_name || '').trim();
+      return author && !title.toLowerCase().includes(author.toLowerCase())
+        ? `${title} ${author}`
+        : title;
+    } catch {
+      return null;
+    }
   }
 }

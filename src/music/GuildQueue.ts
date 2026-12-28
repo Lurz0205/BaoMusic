@@ -1,6 +1,7 @@
 import { Message } from 'discord.js';
 import {
   Band,
+  LoadType,
   Player,
   PlayerUpdate,
   TrackEndEvent,
@@ -13,7 +14,7 @@ import { QueueState } from '../types.js';
 import { buildNowPlayingEmbed, buildPlayerControls } from '../utils/embeds.js';
 import { logger } from '../utils/logger.js';
 import { getBotClient } from './bot-client.js';
-import { getShoukaku } from './lavalink.js';
+import { getShoukaku, resolveWithNodeLink } from './lavalink.js';
 import { Track } from './Track.js';
 
 const MAX_PREVIOUS_TRACKS = 20;
@@ -55,6 +56,8 @@ export class GuildQueue {
   private isDisconnecting = false;
   private isProcessing = false;
   private isTransitioningPrevious = false;
+  private isRecoveringFallback = false;
+  private readonly fallbackAttempted = new WeakSet<Track>();
   private nowPlayingMessage: Message | null = null;
   private lastNpRefreshAt = 0;
 
@@ -105,6 +108,7 @@ export class GuildQueue {
 
     this.handleTrackEnd = (event) => {
       if (this.isDisconnecting) return;
+      if (this.isRecoveringFallback) return;
       if (event.reason === 'replaced') return;
       if (event.reason === 'stopped' && !this.isTransitioningPrevious && !this.currentTrack) {
         // Explicit stop() already cleared state
@@ -120,9 +124,22 @@ export class GuildQueue {
 
     this.handleTrackException = (event) => {
       if (this.isDisconnecting) return;
-      const failedTitle = this.currentTrack?.title || 'bài hát';
+      const failedTrack = this.currentTrack;
+      const failedTitle = failedTrack?.title || 'bài hát';
       const msg = event.exception?.message || event.exception?.cause || 'NodeLink playback exception';
       logger.error(`[NODELINK] Track exception for "${failedTitle}" in "${this.guildName}": ${msg}`);
+
+      // If a YouTube track failed playback (e.g. Render IP bot block), try SoundCloud fallback once automatically
+      if (
+        failedTrack &&
+        failedTrack.source === 'youtube' &&
+        !this.fallbackAttempted.has(failedTrack)
+      ) {
+        this.fallbackAttempted.add(failedTrack);
+        void this.trySoundCloudFallback(failedTrack, msg);
+        return;
+      }
+
       void this.notifyTextChannel(
         `⚠️ Không thể phát **${failedTitle}**\n> Lý do: ${msg.slice(0, 220)}\nĐang tự động chuyển sang bài tiếp theo...`
       );
@@ -239,6 +256,62 @@ export class GuildQueue {
     } catch (err: any) {
       logger.warn(`Failed to notify text channel ${this.textChannelId}: ${err?.message || err}`, 'QUEUE');
     }
+  }
+
+  private async trySoundCloudFallback(failedTrack: Track, originalError: string): Promise<void> {
+    this.isRecoveringFallback = true;
+    try {
+      const query = failedTrack.author && !failedTrack.title.toLowerCase().includes(failedTrack.author.toLowerCase())
+        ? `${failedTrack.title} ${failedTrack.author}`
+        : failedTrack.title;
+      logger.info(`[NODELINK] Attempting SoundCloud playback fallback for "${query}"...`, 'NODELINK');
+
+      const scResult = await resolveWithNodeLink(query, {
+        allowFallbackSearch: false,
+        forcePrefix: 'scsearch',
+      });
+
+      const match =
+        scResult.loadType === LoadType.TRACK
+          ? scResult.data
+          : scResult.loadType === LoadType.SEARCH && scResult.data.length > 0
+            ? scResult.data[0]
+            : null;
+
+      if (match && !this.isDisconnecting && this.currentTrack === failedTrack) {
+        const replacement = Track.fromShoukakuTrack(match, failedTrack.requestedBy);
+        this.fallbackAttempted.add(replacement);
+        if (this.tracks[0] === failedTrack) {
+          this.tracks[0] = replacement;
+        }
+        this.currentTrack = replacement;
+        this.playbackDuration = 0;
+        await this.player.update({
+          track: { encoded: replacement.encoded },
+          position: 0,
+          volume: this.volume,
+          paused: false,
+          filters: {
+            equalizer: buildBassBoostBands(this.bassBoostDb),
+          },
+        });
+        this.isPlaying = true;
+        this.isPaused = false;
+        this.emitChange();
+        logger.success(`[NODELINK] SoundCloud fallback succeeded for "${failedTrack.title}" -> "${replacement.title}"`);
+        return;
+      }
+    } catch (err: any) {
+      logger.warn(`[NODELINK] SoundCloud playback fallback failed: ${err?.message || err}`, 'NODELINK');
+    } finally {
+      this.isRecoveringFallback = false;
+    }
+
+    if (this.isDisconnecting) return;
+    await this.notifyTextChannel(
+      `⚠️ Không thể phát **${failedTrack.title}**\n> Lý do: ${originalError.slice(0, 220)}\nKhông tìm thấy bản dự phòng SoundCloud. Đang chuyển sang bài tiếp theo...`
+    );
+    await this.handleTrackFinished();
   }
 
   public async setNowPlayingMessage(message: Message | null): Promise<void> {

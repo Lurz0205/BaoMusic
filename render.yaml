@@ -19,6 +19,14 @@ services:
         generateValue: true
       - key: NODELINK_CLUSTER_ENABLED
         value: "false"
+      - key: NODELINK_SOURCES_YOUTUBE_ENABLED
+        value: "true"
+      - key: NODELINK_SOURCES_SOUNDCLOUD_ENABLED
+        value: "true"
+      - key: NODELINK_DEFAULTSEARCHSOURCE
+        value: '["youtube","soundcloud"]'
+      - key: NODELINK_UNIFIEDSEARCHSOURCES
+        value: '["youtube","soundcloud"]'
       - key: NODE_OPTIONS
         value: "--max-old-space-size=384"
 
