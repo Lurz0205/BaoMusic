@@ -1,7 +1,31 @@
 services:
+  # 1) Self-hosted NodeLink (Lavalink v4-compatible audio server)
+  # Note: healthCheckPath is intentionally omitted so Render uses a TCP probe on PORT 2333,
+  # because NodeLink's HTTP endpoints (/version, /v4/*) return 401 without Authorization.
+  - type: web
+    name: baomusic-nodelink
+    runtime: docker
+    plan: free
+    dockerfilePath: ./nodelink/Dockerfile
+    dockerContext: ./nodelink
+    envVars:
+      - key: PORT
+        value: "2333"
+      - key: NODELINK_SERVER_PORT
+        value: "2333"
+      - key: NODELINK_SERVER_HOST
+        value: "0.0.0.0"
+      - key: NODELINK_SERVER_PASSWORD
+        generateValue: true
+      - key: NODELINK_CLUSTER_ENABLED
+        value: "false"
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=384"
+
+  # 2) BaoMusic Discord Bot + Web Dashboard (auto-linked to baomusic-nodelink)
   - type: web
     name: baomusic-discord-bot
-    env: docker
+    runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
@@ -11,22 +35,41 @@ services:
       - key: CLIENT_ID
         sync: false
       - key: PORT
-        value: 3000
+        value: "3000"
       - key: NODE_ENV
         value: production
       - key: DASHBOARD_URL
-        value: https://baomusic-4rk8.onrender.com
-      - key: YTDLP_COOKIES_PATH
-        value: cookies/cookie.txt
-      - key: YTDLP_COOKIES_BASE64
+        fromService:
+          type: web
+          name: baomusic-discord-bot
+          envVarKey: RENDER_EXTERNAL_URL
+      # Auto-wired to the Render NodeLink web service over HTTPS/WSS (port 443)
+      - key: NODELINK_NAME
+        value: render-nodelink
+      - key: NODELINK_HOST
+        fromService:
+          type: web
+          name: baomusic-nodelink
+          envVarKey: RENDER_EXTERNAL_HOSTNAME
+      - key: NODELINK_PORT
+        value: "443"
+      - key: NODELINK_SECURE
+        value: "true"
+      - key: NODELINK_PASSWORD
+        fromService:
+          type: web
+          name: baomusic-nodelink
+          envVarKey: NODELINK_SERVER_PASSWORD
+      # Optional: set JSON array to override/add backup nodes
+      - key: NODELINK_NODES
         sync: false
-      - key: YTDLP_PROXY
-        sync: false
+      - key: NODELINK_SEARCH_SOURCE
+        value: ytsearch
       - key: SPOTIFY_CLIENT_ID
         sync: false
       - key: SPOTIFY_CLIENT_SECRET
         sync: false
       - key: IDLE_LEAVE_MS
-        value: 120000
+        value: "120000"
       - key: EMPTY_CHANNEL_LEAVE_MS
-        value: 30000
+        value: "30000"

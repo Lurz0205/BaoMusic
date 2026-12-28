@@ -1,10 +1,9 @@
 import { Express } from 'express';
-import { playerManager } from '../music/PlayerManager.js';
 import { getBotStatus } from '../music/bot-client.js';
+import { playerManager } from '../music/PlayerManager.js';
 
 /**
- * Registers lightweight health check endpoint for Render Free / small VPS uptime monitors.
- * Zero disk I/O, zero external requests, minimal CPU/RAM overhead.
+ * Registers lightweight health check endpoint for Render Free / uptime monitors.
  */
 export function registerHealthRoutes(app: Express): void {
   app.get('/health', (_req, res) => {
@@ -14,7 +13,8 @@ export function registerHealthRoutes(app: Express): void {
       status: 'ok',
       uptimeSec: Math.floor(process.uptime()),
       botOnline: status.online,
-      daveLoaded: status.daveLoaded ?? false,
+      connectedNodes: status.connectedNodes,
+      totalNodes: status.totalNodes,
       activeQueues: playerManager.activeCount,
       rssMb: Math.round(mem.rss / (1024 * 1024)),
     });

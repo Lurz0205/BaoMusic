@@ -15,7 +15,7 @@ export const pauseCommand = {
       });
     }
 
-    const paused = queue.pause();
+    const paused = await queue.pause();
     if (paused) {
       await interaction.reply({
         content: `⏸️ Đã tạm dừng phát nhạc bài: **${queue.currentTrack.title}**!`,

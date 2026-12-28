@@ -11,8 +11,6 @@ import {
   SkipBack,
   SkipForward,
   Square,
-  Trash2,
-  Upload,
   Volume2,
   X,
 } from 'lucide-react';
@@ -30,19 +28,19 @@ import {
   saveStoredBackendUrl,
   saveStoredDashboardKey,
 } from './lib/api';
-import { BotStatus, QueueState } from './types';
+import { BotStatus, LavalinkNodeStatus, QueueState } from './types';
 
 type TabKey = 'player' | 'settings' | 'deploy';
 type SyncMode = 'sse' | 'polling' | 'offline';
 
 interface ConfigInfo {
   isConfigured: boolean;
-  hasCookies: boolean;
   clientId: string;
-  cookiePath: string;
   tokenSet: boolean;
   dashboardUrl?: string;
   keyProtected?: boolean;
+  searchSource?: string;
+  nodesCount?: number;
 }
 
 interface GuildInfo {
@@ -52,70 +50,29 @@ interface GuildInfo {
   textChannels: Array<{ id: string; name: string }>;
 }
 
-interface CookieFileInfo {
-  path: string;
-  exists: boolean;
-  sizeBytes: number;
-  validBasic: boolean;
-  lastUpdated: string | null;
-}
-
-interface CookieInfo {
-  exists: boolean;
-  source?: 'base64' | 'file' | 'none';
-  lastUpdated: string | null;
-  path?: string;
-  hasBase64?: boolean;
-  cookieFile?: CookieFileInfo;
-  priority?: string;
-}
-
-interface LastVoiceEvent {
-  timestamp: string;
-  guildName: string;
-  status: string;
-  closeCode: number | null;
-  label: string | null;
-  detail: string | null;
-}
-
 interface RuntimeDiagnostics {
   environment?: {
     nodeEnv: string;
     runtimeHost: 'ai-studio' | 'render' | 'local';
   };
   nodeVersion: string;
-  jsRuntime?: string;
-  ytDlpPath: string | null;
-  ytDlpVersion: string;
-  ffmpegPath: string | null;
-  ffmpegVersion: string;
-  dave: { loaded: boolean; version: string | null; protocolVersion: number | null };
-  voice?: {
-    discordJsVersion: string | null;
-    voiceLibVersion: string | null;
-    dave: { loaded: boolean; version: string | null; protocolVersion: number | null };
-  };
+  audioEngine?: string;
+  searchSource?: string;
   secrets?: {
     BOT_TOKEN: boolean;
     CLIENT_ID: boolean;
-    YTDLP_COOKIES_BASE64: boolean;
+    NODELINK_NODES: boolean;
     DASHBOARD_API_KEY: boolean;
     SPOTIFY_CLIENT_ID: boolean;
     SPOTIFY_CLIENT_SECRET: boolean;
-    YTDLP_PROXY: boolean;
   };
-  cookieFile?: CookieFileInfo;
-  cookiePriority?: string;
-  cookiesSource: 'base64' | 'file' | 'none';
-  proxyConfigured: boolean;
+  nodes?: LavalinkNodeStatus[];
   discord?: {
     online: boolean;
     username: string | null;
     tag: string | null;
     guildsCount: number;
     latency: number;
-    lastVoiceEvent: LastVoiceEvent | null;
   };
 }
 
@@ -125,7 +82,25 @@ interface StateSnapshot {
   queues?: QueueState[];
   config?: ConfigInfo;
   guilds?: GuildInfo[];
+  nodes?: LavalinkNodeStatus[];
 }
+
+const EXAMPLE_NODES_JSON = `[
+  {
+    "name": "render-primary",
+    "host": "my-nodelink.onrender.com",
+    "port": 443,
+    "password": "change-me",
+    "secure": true
+  },
+  {
+    "name": "backup-1",
+    "host": "backup.example.com",
+    "port": 2333,
+    "password": "change-me",
+    "secure": false
+  }
+]`;
 
 function formatClock(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds || 0));
@@ -161,7 +136,6 @@ function TrackThumb({ src, alt }: { src?: string; alt: string }) {
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('player');
 
-  // Shared backend target so Render & AI Studio dashboards sync to one bot instance
   const [apiBase, setApiBase] = useState<string>(() => loadStoredBackendUrl());
   const [draftApiBase, setDraftApiBase] = useState<string>(() => loadStoredBackendUrl());
   const [dashboardKey, setDashboardKey] = useState<string>(() => loadStoredDashboardKey());
@@ -169,25 +143,19 @@ export default function App() {
   const [syncMode, setSyncMode] = useState<SyncMode>('polling');
   const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
 
-  // Live bot state
   const [status, setStatus] = useState<BotStatus | null>(null);
   const [queues, setQueues] = useState<QueueState[]>([]);
   const [config, setConfig] = useState<ConfigInfo | null>(null);
   const [guilds, setGuilds] = useState<GuildInfo[]>([]);
+  const [nodes, setNodes] = useState<LavalinkNodeStatus[]>([]);
   const [diagnostics, setDiagnostics] = useState<RuntimeDiagnostics | null>(null);
-  const [cookieInfo, setCookieInfo] = useState<CookieInfo | null>(null);
-  const [ytDlpVersion, setYtDlpVersion] = useState<string>('—');
 
-  // Quick play form state
   const [selectedGuildId, setSelectedGuildId] = useState('');
   const [selectedVoiceId, setSelectedVoiceId] = useState('');
   const [selectedTextId, setSelectedTextId] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Action states
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [uploadingCookie, setUploadingCookie] = useState(false);
-  const [cookieTextDraft, setCookieTextDraft] = useState('');
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [testingHealth, setTestingHealth] = useState(false);
@@ -210,6 +178,7 @@ export default function App() {
     if (Array.isArray(snap.queues)) setQueues(snap.queues);
     if (snap.config) setConfig(snap.config);
     if (Array.isArray(snap.guilds)) setGuilds(snap.guilds);
+    if (Array.isArray(snap.nodes)) setNodes(snap.nodes);
     setLastSyncAt(snap.timestamp || Date.now());
   }, []);
 
@@ -225,25 +194,6 @@ export default function App() {
           return true;
         }
       }
-
-      // Fallback for older backends that do not expose /api/state yet
-      const [statusRes, queuesRes, configRes, guildsRes] = await Promise.all([
-        fetch(buildApiUrl(apiBase, '/api/status')),
-        fetch(buildApiUrl(apiBase, '/api/queues')),
-        fetch(buildApiUrl(apiBase, '/api/config')),
-        fetch(buildApiUrl(apiBase, '/api/guilds')),
-      ]);
-
-      const next: StateSnapshot = {};
-      if (statusRes.ok) next.status = (await parseJsonSafe<BotStatus>(statusRes)) || undefined;
-      if (queuesRes.ok) next.queues = (await parseJsonSafe<QueueState[]>(queuesRes)) || undefined;
-      if (configRes.ok) next.config = (await parseJsonSafe<ConfigInfo>(configRes)) || undefined;
-      if (guildsRes.ok) next.guilds = (await parseJsonSafe<GuildInfo[]>(guildsRes)) || undefined;
-
-      if (next.status || next.config || next.queues) {
-        applySnapshot(next);
-        return true;
-      }
       setSyncMode('offline');
       return false;
     } catch {
@@ -252,24 +202,15 @@ export default function App() {
     }
   }, [apiBase, applySnapshot, dashboardKey]);
 
-  const fetchSettingsMeta = useCallback(async () => {
+  const fetchDiagnostics = useCallback(async () => {
     try {
-      const [cookieRes, verRes, diagRes] = await Promise.all([
-        fetch(buildApiUrl(apiBase, '/api/settings/cookies')),
-        fetch(buildApiUrl(apiBase, '/api/settings/ytdlp-version')),
-        fetch(buildApiUrl(apiBase, '/api/diagnostics')),
-      ]);
-      if (cookieRes.ok) {
-        const data = await parseJsonSafe<CookieInfo>(cookieRes);
-        if (data) setCookieInfo(data);
-      }
-      if (verRes.ok) {
-        const data = await parseJsonSafe<{ version?: string }>(verRes);
-        if (data?.version) setYtDlpVersion(data.version);
-      }
-      if (diagRes.ok) {
-        const data = await parseJsonSafe<RuntimeDiagnostics>(diagRes);
-        if (data) setDiagnostics(data);
+      const res = await fetch(buildApiUrl(apiBase, '/api/diagnostics'));
+      if (res.ok) {
+        const data = await parseJsonSafe<RuntimeDiagnostics>(res);
+        if (data) {
+          setDiagnostics(data);
+          if (Array.isArray(data.nodes)) setNodes(data.nodes);
+        }
       } else {
         setDiagnostics(null);
       }
@@ -278,16 +219,14 @@ export default function App() {
     }
   }, [apiBase]);
 
-  // Reset cached guild selection when switching backend target
   useEffect(() => {
     setSelectedGuildId('');
     setSelectedVoiceId('');
     setSelectedTextId('');
     setDiagnostics(null);
-    setCookieInfo(null);
+    setNodes([]);
   }, [apiBase]);
 
-  // Real-time two-way SSE sync + clean polling fallback
   useEffect(() => {
     let closed = false;
     let source: EventSource | null = null;
@@ -309,7 +248,7 @@ export default function App() {
     };
 
     void fetchSnapshot();
-    void fetchSettingsMeta();
+    void fetchDiagnostics();
 
     try {
       const sseUrl = buildApiUrl(apiBase, '/api/events');
@@ -346,20 +285,18 @@ export default function App() {
     const handleVisibilityChange = () => {
       if (closed || document.visibilityState !== 'visible') return;
       void fetchSnapshot();
-      void fetchSettingsMeta();
+      void fetchDiagnostics();
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    // Safety refresh every 20s even when SSE is healthy (keeps settings fresh)
     const metaTimer = window.setInterval(() => {
-      void fetchSettingsMeta();
+      void fetchDiagnostics();
     }, 20_000);
 
-    // Lightweight local elapsed-time tick for smooth playback clock
     const clockTimer = window.setInterval(() => {
       setQueues((prev) =>
         prev.map((q) => {
-          if (q.isPlaying && !q.isPaused && q.currentTrack) {
+          if (q.isPlaying && !q.isPaused && q.currentTrack && !q.currentTrack.isStream) {
             const cap = q.currentTrack.duration > 0 ? q.currentTrack.duration : q.playbackDuration + 1;
             return { ...q, playbackDuration: Math.min(q.playbackDuration + 1, cap) };
           }
@@ -376,7 +313,7 @@ export default function App() {
       window.clearInterval(metaTimer);
       window.clearInterval(clockTimer);
     };
-  }, [apiBase, applySnapshot, fetchSettingsMeta, fetchSnapshot]);
+  }, [apiBase, applySnapshot, fetchDiagnostics, fetchSnapshot]);
 
   const handleSaveBackend = (nextUrl: string, nextKey?: string) => {
     const cleanUrl = normalizeBaseUrl(nextUrl);
@@ -401,10 +338,15 @@ export default function App() {
         signal: AbortSignal.timeout(5000),
       });
       const ms = Math.round(performance.now() - start);
-      const data = await parseJsonSafe<{ botOnline?: boolean; daveLoaded?: boolean; activeQueues?: number }>(res);
+      const data = await parseJsonSafe<{
+        botOnline?: boolean;
+        connectedNodes?: number;
+        totalNodes?: number;
+        activeQueues?: number;
+      }>(res);
       if (res.ok && data) {
         setHealthResult(
-          `OK (${ms} ms) · Bot: ${data.botOnline ? 'Online' : 'Offline'} · DAVE: ${data.daveLoaded ? 'OK' : 'Thiếu'} · ${data.activeQueues ?? 0} phòng`
+          `OK (${ms} ms) · Bot: ${data.botOnline ? 'Online' : 'Offline'} · NodeLink: ${data.connectedNodes ?? 0}/${data.totalNodes ?? 0} · ${data.activeQueues ?? 0} phòng`
         );
       } else {
         setHealthResult(`HTTP ${res.status}`);
@@ -499,8 +441,9 @@ export default function App() {
       });
       const data = await parseJsonSafe<{ success?: boolean; message?: string }>(res);
       if (res.ok && data?.success) {
-        showNotice('success', 'Đã khởi động lại kết nối Discord.');
+        showNotice('success', 'Đã khởi động lại bot & kết nối NodeLink.');
         void fetchSnapshot();
+        void fetchDiagnostics();
       } else {
         showNotice('error', data?.message || 'Không thể khởi động lại bot.');
       }
@@ -508,111 +451,6 @@ export default function App() {
       showNotice('error', `Lỗi kết nối: ${err?.message || err}`);
     } finally {
       setBusyAction(null);
-    }
-  };
-
-  const handleUpdateYtDlp = async () => {
-    setBusyAction('ytdlp');
-    try {
-      const res = await fetch(buildApiUrl(apiBase, '/api/settings/update-ytdlp'), {
-        method: 'POST',
-        headers: createAuthHeaders(dashboardKey),
-      });
-      const data = await parseJsonSafe<{ success?: boolean; message?: string; version?: string }>(res);
-      if (res.ok && data?.success) {
-        if (data.version) setYtDlpVersion(data.version);
-        showNotice('success', data.message || 'Đã cập nhật yt-dlp.');
-        void fetchSettingsMeta();
-      } else {
-        showNotice('error', data?.message || 'Lỗi cập nhật yt-dlp.');
-      }
-    } catch (err: any) {
-      showNotice('error', `Lỗi kết nối: ${err?.message || err}`);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleCookieUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setUploadingCookie(true);
-    const formData = new FormData();
-    formData.append('cookieFile', file);
-
-    try {
-      const res = await fetch(buildApiUrl(apiBase, '/api/settings/cookies'), {
-        method: 'POST',
-        headers: createAuthHeaders(dashboardKey),
-        body: formData,
-      });
-      const data = await parseJsonSafe<{ success?: boolean; message?: string }>(res);
-      if (res.ok && data?.success) {
-        showNotice('success', data.message || 'Đã cập nhật cookies.txt.');
-        void fetchSettingsMeta();
-        void fetchSnapshot();
-      } else {
-        showNotice('error', data?.message || `Tải file cookies thất bại (HTTP ${res.status}).`);
-      }
-    } catch (err: any) {
-      const target = apiBase || 'máy chủ hiện tại';
-      const detail = err?.message || 'Lỗi mạng/CORS';
-      const hint = apiBase ? ' (thử chuyển Đồng bộ Backend về Máy chủ hiện tại).' : '';
-      showNotice('error', `Không gửi được cookies tới ${target}: ${detail}${hint}`);
-    } finally {
-      setUploadingCookie(false);
-      e.target.value = '';
-    }
-  };
-
-  const handleSaveCookieText = async () => {
-    if (!cookieTextDraft.trim()) return;
-    setUploadingCookie(true);
-    try {
-      const res = await fetch(buildApiUrl(apiBase, '/api/cookie'), {
-        method: 'POST',
-        headers: createAuthHeaders(dashboardKey, { 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ cookieText: cookieTextDraft }),
-      });
-      const data = await parseJsonSafe<{ success?: boolean; message?: string }>(res);
-      if (res.ok && data?.success) {
-        setCookieTextDraft('');
-        showNotice('success', data.message || 'Đã lưu cookies.txt.');
-        void fetchSettingsMeta();
-        void fetchSnapshot();
-      } else {
-        showNotice('error', data?.message || `Không thể lưu nội dung cookie (HTTP ${res.status}).`);
-      }
-    } catch (err: any) {
-      const target = apiBase || 'máy chủ hiện tại';
-      const detail = err?.message || 'Lỗi mạng/CORS';
-      const hint = apiBase ? ' (thử chuyển Đồng bộ Backend về Máy chủ hiện tại).' : '';
-      showNotice('error', `Không gửi được cookies tới ${target}: ${detail}${hint}`);
-    } finally {
-      setUploadingCookie(false);
-    }
-  };
-
-  const handleDeleteCookieFile = async () => {
-    setUploadingCookie(true);
-    try {
-      const res = await fetch(buildApiUrl(apiBase, '/api/settings/cookies'), {
-        method: 'DELETE',
-        headers: createAuthHeaders(dashboardKey),
-      });
-      const data = await parseJsonSafe<{ success?: boolean; message?: string }>(res);
-      if (res.ok && data?.success) {
-        showNotice('success', data.message || 'Đã xóa cookies/cookie.txt.');
-        void fetchSettingsMeta();
-        void fetchSnapshot();
-      } else {
-        showNotice('error', data?.message || `Không xóa được file cookie (HTTP ${res.status}).`);
-      }
-    } catch (err: any) {
-      showNotice('error', `Lỗi kết nối: ${err?.message || err}`);
-    } finally {
-      setUploadingCookie(false);
     }
   };
 
@@ -634,10 +472,11 @@ export default function App() {
 
   const envBadge = getEnvironmentBadge(apiBase);
   const selectedHasQueue = selectedGuildId ? queues.some((q) => q.guildId === selectedGuildId) : false;
+  const connectedNodes = status?.connectedNodes ?? nodes.filter((n) => n.state === 'connected').length;
+  const totalNodes = status?.totalNodes ?? nodes.length;
 
   return (
     <div className="min-h-screen bg-[#0d0f12] text-[#f1f3f5] font-sans">
-      {/* Top Bar: strict 3-zone contract */}
       <header className="sticky top-0 z-30 h-16 bg-[#0d0f12] border-b border-[#252a33]">
         <div className="max-w-[1200px] mx-auto h-full px-6 flex items-center justify-between gap-6">
           <div className="flex items-center gap-3 shrink-0">
@@ -662,9 +501,7 @@ export default function App() {
                   type="button"
                   onClick={() => handleSaveBackend('')}
                   className={`px-2 py-0.5 text-[11px] font-mono rounded-sm transition-colors whitespace-nowrap cursor-pointer ${
-                    !apiBase
-                      ? 'bg-[#3b82f6]/20 text-[#93c5fd]'
-                      : 'text-[#9aa3b2] hover:text-[#f1f3f5]'
+                    !apiBase ? 'bg-[#3b82f6]/20 text-[#93c5fd]' : 'text-[#9aa3b2] hover:text-[#f1f3f5]'
                   }`}
                 >
                   DEV
@@ -724,7 +561,7 @@ export default function App() {
                 onClick={() => setActiveTab('settings')}
                 className="px-4 py-2 text-sm font-medium bg-[#1a1e25] hover:bg-[#252a33] text-[#f1f3f5] border border-[#252a33] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Kết nối backend
+                Cấu hình
               </button>
             )}
           </div>
@@ -732,7 +569,6 @@ export default function App() {
       </header>
 
       <main className="max-w-[1200px] mx-auto px-6 py-8 space-y-8">
-        {/* Toast feedback (flat, hairline, no thick left bar) */}
         {notice && (
           <div
             role="status"
@@ -754,11 +590,10 @@ export default function App() {
           </div>
         )}
 
-        {/* Warn explicitly if AI Studio preview is still pointed at remote Render */}
         {isAiStudioHost() && apiBase && (
           <div className="bg-[#14171c] border border-[#f59e0b]/50 rounded-lg px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <p className="text-sm text-[#f1f3f5]">
-              Đang điều khiển backend từ xa <code className="font-mono text-xs">{apiBase}</code> thay vì container AI Studio nội bộ.
+              Đang điều khiển backend từ xa <code className="font-mono text-xs">{apiBase}</code>.
             </p>
             <button
               type="button"
@@ -770,7 +605,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Primary KPI summary row: flat hairline dividers, unboxed metadata */}
+        {/* KPI summary */}
         <section className="bg-[#14171c] border border-[#252a33] rounded-lg grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[#252a33]">
           <div className="p-5 space-y-1">
             <div className="text-xs text-[#9aa3b2]">Bot</div>
@@ -778,21 +613,21 @@ export default function App() {
               {status === null ? 'Đang tải...' : status.online ? `@${status.username}` : 'Offline'}
             </div>
             <div className="text-xs text-[#707a8a]">
-              {syncMode === 'sse'
-                ? 'Đồng bộ SSE'
-                : syncMode === 'polling'
-                  ? 'Polling 4s'
-                  : 'Mất kết nối'}
+              {syncMode === 'sse' ? 'Đồng bộ SSE' : syncMode === 'polling' ? 'Polling 4s' : 'Mất kết nối'}
             </div>
           </div>
 
           <div className="p-5 space-y-1">
-            <div className="text-xs text-[#9aa3b2]">Độ trễ Gateway</div>
-            <div className="text-xl font-semibold font-mono tabular-nums text-[#f1f3f5]">
-              {status?.online && status.latency >= 0 ? `${status.latency} ms` : '—'}
+            <div className="text-xs text-[#9aa3b2]">NodeLink (Lavalink v4)</div>
+            <div
+              className={`text-xl font-semibold font-mono tabular-nums ${
+                connectedNodes > 0 ? 'text-[#22c55e]' : 'text-[#f59e0b]'
+              }`}
+            >
+              {totalNodes > 0 ? `${connectedNodes}/${totalNodes}` : '0/0'}
             </div>
             <div className="text-xs text-[#707a8a]">
-              DAVE: {status?.daveLoaded ? 'Đã tải' : status === null ? '—' : 'Thiếu'}
+              {status?.online && status.latency >= 0 ? `Gateway ${status.latency} ms` : '—'}
             </div>
           </div>
 
@@ -815,28 +650,24 @@ export default function App() {
           </div>
         </section>
 
-        {/* === TAB 1: PLAYER & QUEUES === */}
+        {/* === TAB 1: PLAYER === */}
         {activeTab === 'player' && (
           <div className="space-y-8">
-            {/* Offline warning when configured */}
-            {config?.isConfigured && status && !status.online && (
-              <div className="bg-[#14171c] border border-[#ef4444]/40 rounded-lg px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            {totalNodes === 0 && status !== null && (
+              <div className="bg-[#14171c] border border-[#f59e0b]/40 rounded-lg px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <p className="text-sm text-[#f1f3f5]">
-                  Backend đã có cấu hình nhưng bot chưa online trên Discord.
+                  Chưa cấu hình node NodeLink / Lavalink v4 (`NODELINK_NODES` hoặc `NODELINK_HOST`).
                 </p>
                 <button
                   type="button"
-                  onClick={handleRestartBot}
-                  disabled={busyAction === 'restart'}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium bg-[#ef4444] hover:bg-[#dc2626] disabled:opacity-50 text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => setActiveTab('deploy')}
+                  className="px-4 py-2 text-sm font-medium bg-[#1a1e25] hover:bg-[#252a33] border border-[#252a33] text-[#f1f3f5] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <RefreshCw className={`w-4 h-4 ${busyAction === 'restart' ? 'animate-spin' : ''}`} />
-                  Kết nối lại
+                  Xem hướng dẫn cấu hình
                 </button>
               </div>
             )}
 
-            {/* Quick Play & Bot Actions */}
             <section className="bg-[#14171c] border border-[#252a33] rounded-lg p-6 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <h2 className="text-lg font-semibold text-[#f1f3f5]">Phát nhanh</h2>
@@ -939,7 +770,7 @@ export default function App() {
               </form>
             </section>
 
-            {/* Active Voice Rooms */}
+            {/* Active rooms */}
             <section className="space-y-4">
               <div className="flex items-baseline justify-between gap-4">
                 <h2 className="text-lg font-semibold text-[#f1f3f5]">Phòng thoại</h2>
@@ -960,7 +791,7 @@ export default function App() {
                   {queues.map((room) => {
                     const track = room.currentTrack;
                     const pct =
-                      track && track.duration > 0
+                      track && track.duration > 0 && !track.isStream
                         ? Math.min(100, Math.max(0, (room.playbackDuration / track.duration) * 100))
                         : 0;
                     const upcoming = room.tracks.slice(1);
@@ -971,7 +802,6 @@ export default function App() {
                         className="bg-[#14171c] border border-[#252a33] rounded-lg overflow-hidden"
                       >
                         <div className="p-6 space-y-5">
-                          {/* Room meta row (zero pills) */}
                           <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="flex flex-wrap items-center gap-2 text-xs text-[#9aa3b2]">
                               <span className="font-medium text-[#f1f3f5]">{room.guildName}</span>
@@ -981,31 +811,12 @@ export default function App() {
                               <span>
                                 {room.isPaused ? 'Tạm dừng' : room.isPlaying ? 'Đang phát' : 'Chờ'}
                               </span>
-                              {room.audioMode && (
+                              {room.nodeName && (
                                 <>
                                   <span aria-hidden="true">·</span>
-                                  <span
-                                    className={`font-mono ${
-                                      room.audioMode === 'passthrough-opus'
-                                        ? 'text-[#22c55e]'
-                                        : 'text-[#93c5fd]'
-                                    }`}
-                                  >
-                                    {room.audioMode === 'passthrough-opus'
-                                      ? 'Opus Gốc (Sạch nhất)'
-                                      : room.audioMode === 'ffmpeg-libopus'
-                                        ? 'FFmpeg Re-encode (libopus)'
-                                        : 'FFmpeg Raw PCM'}
-                                  </span>
-                                </>
-                              )}
-                              {room.audioMeta && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono text-[#707a8a]">
-                                    {room.audioMeta.formatId} · {room.audioMeta.acodec}
-                                    {room.audioMeta.asr ? ` · ${Math.round(room.audioMeta.asr / 1000)}kHz` : ''}
-                                    {room.channelBitrateKbps ? ` · ch ${room.channelBitrateKbps}kbps` : ''}
+                                  <span className="font-mono text-[#93c5fd]">
+                                    {room.nodeName}
+                                    {room.playerPing >= 0 ? ` · ${room.playerPing} ms` : ''}
                                   </span>
                                 </>
                               )}
@@ -1026,20 +837,6 @@ export default function App() {
                                   <option value={6}>+6 dB</option>
                                 </select>
                               </label>
-
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleControl(room.guildId, 'normalize', !room.normalize)
-                                }
-                                className={`h-8 px-3 rounded text-xs font-medium border transition-colors whitespace-nowrap cursor-pointer ${
-                                  room.normalize
-                                    ? 'bg-[#3b82f6] border-[#3b82f6] text-white'
-                                    : 'bg-[#1a1e25] border-[#252a33] text-[#9aa3b2] hover:text-[#f1f3f5]'
-                                }`}
-                              >
-                                Chuẩn hóa: {room.normalize ? 'Bật' : 'Tắt'}
-                              </button>
 
                               <label className="inline-flex items-center gap-2 text-xs text-[#9aa3b2]">
                                 <span>Lặp</span>
@@ -1068,7 +865,6 @@ export default function App() {
                             </div>
                           </div>
 
-                          {/* Current track */}
                           {track ? (
                             <div className="flex items-start gap-4">
                               <TrackThumb src={track.thumbnail} alt={track.title} />
@@ -1083,9 +879,15 @@ export default function App() {
                                     {track.title}
                                   </a>
                                   <div className="flex flex-wrap items-center gap-2 text-xs text-[#9aa3b2]">
+                                    {track.author && (
+                                      <>
+                                        <span>{track.author}</span>
+                                        <span aria-hidden="true">·</span>
+                                      </>
+                                    )}
                                     <span>{track.requestedBy.username}</span>
                                     <span aria-hidden="true">·</span>
-                                    <span>{track.source}</span>
+                                    <span className="uppercase">{track.source}</span>
                                   </div>
                                 </div>
 
@@ -1107,19 +909,16 @@ export default function App() {
                             <p className="text-sm text-[#9aa3b2]">Hàng chờ đang trống.</p>
                           )}
 
-                          {/* Transport controls */}
                           <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
                                 onClick={() => handleControl(room.guildId, 'previous')}
                                 className="h-9 w-9 inline-flex items-center justify-center rounded-md bg-[#1a1e25] hover:bg-[#252a33] border border-[#252a33] text-[#f1f3f5] cursor-pointer"
-                                title="Bài trước"
                                 aria-label="Bài trước"
                               >
                                 <SkipBack className="w-4 h-4" />
                               </button>
-
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1130,7 +929,7 @@ export default function App() {
                                 {room.isPaused ? (
                                   <>
                                     <Play className="w-4 h-4" />
-                                    Tiếp tục
+                                    Phát tiếp
                                   </>
                                 ) : (
                                   <>
@@ -1139,103 +938,73 @@ export default function App() {
                                   </>
                                 )}
                               </button>
-
                               <button
                                 type="button"
                                 onClick={() => handleControl(room.guildId, 'skip')}
                                 className="h-9 w-9 inline-flex items-center justify-center rounded-md bg-[#1a1e25] hover:bg-[#252a33] border border-[#252a33] text-[#f1f3f5] cursor-pointer"
-                                title="Bỏ qua"
                                 aria-label="Bỏ qua"
                               >
                                 <SkipForward className="w-4 h-4" />
                               </button>
-
                               <button
                                 type="button"
                                 onClick={() => handleControl(room.guildId, 'shuffle')}
                                 className="h-9 w-9 inline-flex items-center justify-center rounded-md bg-[#1a1e25] hover:bg-[#252a33] border border-[#252a33] text-[#f1f3f5] cursor-pointer"
-                                title="Xáo trộn hàng chờ"
-                                aria-label="Xáo trộn hàng chờ"
+                                aria-label="Trộn hàng chờ"
                               >
                                 <Shuffle className="w-4 h-4" />
                               </button>
-
                               <button
                                 type="button"
                                 onClick={() => handleControl(room.guildId, 'stop')}
                                 className="h-9 w-9 inline-flex items-center justify-center rounded-md bg-[#1a1e25] hover:bg-[#ef4444]/20 border border-[#252a33] text-[#ef4444] cursor-pointer"
-                                title="Dừng và xóa hàng chờ"
-                                aria-label="Dừng và xóa hàng chờ"
+                                aria-label="Dừng phát"
                               >
                                 <Square className="w-4 h-4" />
                               </button>
                             </div>
 
-                            <div className="flex flex-col items-end gap-1">
-                              <div className="flex items-center gap-3">
-                                <Volume2 className="w-4 h-4 text-[#9aa3b2]" aria-hidden="true" />
-                                <input
-                                  type="range"
-                                  min={0}
-                                  max={120}
-                                  value={room.volume}
-                                  onChange={(e) =>
-                                    handleControl(room.guildId, 'volume', Number(e.target.value))
-                                  }
-                                  className="w-28 accent-[#3b82f6] cursor-pointer"
-                                  aria-label="Âm lượng"
-                                />
-                                <span
-                                  className={`w-11 text-right text-xs font-mono tabular-nums ${
-                                    room.volume > 100 ? 'text-[#f59e0b]' : 'text-[#9aa3b2]'
-                                  }`}
-                                >
-                                  {room.volume}%
-                                </span>
-                              </div>
-                              {(room.volume !== 100 || (room.bassBoostDb ?? 0) > 0 || room.normalize) && (
-                                <span className="text-[11px] text-[#707a8a]">
-                                  {room.volume > 100
-                                    ? 'Qua alimiter chống vỡ tiếng · khuyến nghị 80–100%'
-                                    : 'Đổi filter/volume chuyển sang FFmpeg Re-encode từ bài sau'}
-                                </span>
-                              )}
-                            </div>
+                            <label className="flex items-center gap-3 text-xs text-[#9aa3b2]">
+                              <Volume2 className="w-4 h-4" aria-hidden="true" />
+                              <input
+                                type="range"
+                                min={0}
+                                max={120}
+                                value={room.volume}
+                                onChange={(e) =>
+                                  handleControl(room.guildId, 'volume', Number(e.target.value))
+                                }
+                                className="w-28 accent-[#3b82f6] cursor-pointer"
+                              />
+                              <span className="font-mono tabular-nums text-[#f1f3f5] w-10 text-right">
+                                {room.volume}%
+                              </span>
+                            </label>
                           </div>
                         </div>
 
-                        {/* Upcoming queue table separated by hairline */}
                         {upcoming.length > 0 && (
-                          <div className="border-t border-[#252a33]">
-                            <div className="px-6 py-2.5 flex items-center justify-between text-xs text-[#707a8a]">
-                              <span>Tiếp theo</span>
-                              <span className="font-mono tabular-nums">{upcoming.length} bài</span>
+                          <div className="border-t border-[#252a33] px-6 py-4 space-y-2 bg-[#111419]">
+                            <div className="text-xs text-[#9aa3b2]">
+                              Tiếp theo ({upcoming.length} bài)
                             </div>
                             <ul className="divide-y divide-[#252a33]">
-                              {upcoming.slice(0, 8).map((item, idx) => (
+                              {upcoming.slice(0, 6).map((item, idx) => (
                                 <li
                                   key={`${item.url}-${idx}`}
-                                  className="px-6 py-2.5 flex items-center gap-4 text-sm"
+                                  className="py-2 flex items-center justify-between gap-4 text-sm"
                                 >
-                                  <span className="w-6 text-xs font-mono tabular-nums text-[#707a8a]">
-                                    {idx + 1}
-                                  </span>
-                                  <span className="flex-1 min-w-0 truncate text-[#f1f3f5]">
-                                    {item.title}
-                                  </span>
-                                  <span className="text-xs text-[#707a8a] hidden sm:inline truncate max-w-[160px]">
-                                    {item.requestedBy.username}
-                                  </span>
-                                  <span className="text-xs font-mono tabular-nums text-[#9aa3b2] shrink-0">
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <span className="font-mono tabular-nums text-xs text-[#707a8a] w-5">
+                                      {idx + 1}.
+                                    </span>
+                                    <span className="text-[#f1f3f5] truncate">{item.title}</span>
+                                  </div>
+                                  <span className="font-mono tabular-nums text-xs text-[#707a8a] shrink-0">
                                     {item.durationString}
                                   </span>
                                 </li>
                               ))}
-                              {upcoming.length > 8 && (
-                                <li className="px-6 py-2.5 text-xs text-[#707a8a]">
-                                  +{upcoming.length - 8} bài khác trong hàng chờ
-                                </li>
-                              )}
                             </ul>
                           </div>
                         )}
@@ -1248,72 +1017,37 @@ export default function App() {
           </div>
         )}
 
-        {/* === TAB 2: SETTINGS & SYNC === */}
+        {/* === TAB 2: SETTINGS === */}
         {activeTab === 'settings' && (
           <div className="space-y-8 max-w-3xl">
-            {/* Two-dashboard backend sync */}
-            <section className="bg-[#14171c] border border-[#252a33] rounded-lg p-6 space-y-5">
+            <section className="bg-[#14171c] border border-[#252a33] rounded-lg p-6 space-y-4">
               <div className="space-y-1">
                 <h2 className="text-lg font-semibold text-[#f1f3f5]">Đồng bộ Backend</h2>
                 <p className="text-sm text-[#9aa3b2]">
-                  Mở cùng lúc Render và AI Studio bằng cách trỏ cả hai về chung một backend bot (SSE đồng bộ tức thì, tránh 2 bot tranh nhau Gateway Discord).
+                  Chuyển giữa backend AI Studio nội bộ và server Render.
                 </p>
               </div>
-
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleSaveBackend('')}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                    !apiBase
-                      ? 'bg-[#3b82f6] border-[#3b82f6] text-white'
-                      : 'bg-[#1a1e25] border-[#252a33] text-[#9aa3b2] hover:text-[#f1f3f5]'
-                  }`}
-                >
-                  Máy chủ hiện tại
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSaveBackend(DEFAULT_RENDER_URL)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                    apiBase === DEFAULT_RENDER_URL
-                      ? 'bg-[#3b82f6] border-[#3b82f6] text-white'
-                      : 'bg-[#1a1e25] border-[#252a33] text-[#9aa3b2] hover:text-[#f1f3f5]'
-                  }`}
-                >
-                  Render ({DEFAULT_RENDER_URL.replace(/^https?:\/\//, '')})
-                </button>
-              </div>
-
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="space-y-1.5 block">
-                  <span className="text-xs text-[#9aa3b2]">URL Backend tùy chỉnh</span>
-                  <input
-                    type="url"
-                    value={draftApiBase}
-                    onChange={(e) => setDraftApiBase(e.target.value)}
-                    placeholder={DEFAULT_RENDER_URL}
-                    className="w-full h-10 bg-[#1a1e25] border border-[#252a33] rounded-md px-3 text-sm text-[#f1f3f5] placeholder:text-[#707a8a]"
-                  />
-                </label>
-
-                <label className="space-y-1.5 block">
-                  <span className="text-xs text-[#9aa3b2]">DASHBOARD_API_KEY (nếu bật)</span>
-                  <input
-                    type="password"
-                    value={draftDashboardKey}
-                    onChange={(e) => setDraftDashboardKey(e.target.value)}
-                    placeholder="Để trống nếu không đặt"
-                    className="w-full h-10 bg-[#1a1e25] border border-[#252a33] rounded-md px-3 text-sm text-[#f1f3f5] placeholder:text-[#707a8a]"
-                  />
-                </label>
+                <input
+                  type="text"
+                  value={draftApiBase}
+                  onChange={(e) => setDraftApiBase(e.target.value)}
+                  placeholder="Để trống = máy chủ hiện tại"
+                  className="h-10 bg-[#1a1e25] border border-[#252a33] rounded-md px-3 text-sm font-mono text-[#f1f3f5] placeholder:text-[#707a8a]"
+                />
+                <input
+                  type="password"
+                  value={draftDashboardKey}
+                  onChange={(e) => setDraftDashboardKey(e.target.value)}
+                  placeholder="DASHBOARD_API_KEY (tùy chọn)"
+                  className="h-10 bg-[#1a1e25] border border-[#252a33] rounded-md px-3 text-sm font-mono text-[#f1f3f5] placeholder:text-[#707a8a]"
+                />
               </div>
-
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => handleSaveBackend(draftApiBase, draftDashboardKey)}
-                  className="px-4 py-2 text-sm font-medium bg-[#3b82f6] hover:bg-[#2563eb] text-white rounded-md transition-colors cursor-pointer"
+                  className="px-4 py-2 text-sm font-medium bg-[#3b82f6] hover:bg-[#2563eb] text-white rounded-md cursor-pointer"
                 >
                   Lưu kết nối
                 </button>
@@ -1321,110 +1055,112 @@ export default function App() {
                   type="button"
                   onClick={handleTestBackend}
                   disabled={testingHealth}
-                  className="px-4 py-2 text-sm font-medium bg-[#1a1e25] hover:bg-[#252a33] border border-[#252a33] text-[#f1f3f5] rounded-md transition-colors cursor-pointer"
+                  className="px-4 py-2 text-sm font-medium bg-[#1a1e25] hover:bg-[#252a33] border border-[#252a33] text-[#f1f3f5] rounded-md cursor-pointer"
                 >
                   {testingHealth ? 'Đang kiểm tra...' : 'Kiểm tra /health'}
                 </button>
                 {healthResult && (
-                  <span className="text-xs font-mono tabular-nums text-[#9aa3b2]">{healthResult}</span>
+                  <span className="text-xs font-mono text-[#9aa3b2]">{healthResult}</span>
                 )}
               </div>
             </section>
 
-            {/* Live 2026 runtime diagnostics */}
+            {/* NodeLink Nodes Status */}
             <section className="bg-[#14171c] border border-[#252a33] rounded-lg overflow-hidden">
-              <div className="px-6 py-4 flex items-center justify-between gap-4 border-b border-[#252a33]">
-                <h2 className="text-lg font-semibold text-[#f1f3f5]">Chẩn đoán hệ thống</h2>
+              <div className="px-6 py-4 border-b border-[#252a33] flex items-center justify-between gap-4">
+                <h2 className="text-lg font-semibold text-[#f1f3f5]">Danh sách NodeLink / Lavalink v4</h2>
                 <button
                   type="button"
-                  onClick={handleUpdateYtDlp}
-                  disabled={busyAction === 'ytdlp'}
-                  className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium bg-[#1a1e25] hover:bg-[#252a33] disabled:opacity-50 border border-[#252a33] text-[#f1f3f5] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                  onClick={() => void fetchDiagnostics()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs bg-[#1a1e25] hover:bg-[#252a33] border border-[#252a33] rounded-md text-[#f1f3f5] cursor-pointer"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${busyAction === 'ytdlp' ? 'animate-spin' : ''}`} />
-                  {busyAction === 'ytdlp' ? 'Đang cập nhật...' : 'Cập nhật yt-dlp'}
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Làm mới
                 </button>
               </div>
+              {nodes.length === 0 ? (
+                <div className="px-6 py-8 text-sm text-[#9aa3b2]">
+                  Chưa có node nào được cấu hình. Thiết lập biến <code className="font-mono text-[#f1f3f5]">NODELINK_NODES</code> hoặc <code className="font-mono text-[#f1f3f5]">NODELINK_HOST</code> trên server.
+                </div>
+              ) : (
+                <table className="w-full text-left text-sm">
+                  <thead className="border-b border-[#252a33] text-xs text-[#9aa3b2]">
+                    <tr>
+                      <th className="px-6 py-3 font-medium">Node</th>
+                      <th className="px-6 py-3 font-medium">Endpoint</th>
+                      <th className="px-6 py-3 font-medium">Trạng thái</th>
+                      <th className="px-6 py-3 font-medium">Players</th>
+                      <th className="px-6 py-3 font-medium text-right">CPU / RAM</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#252a33]">
+                    {nodes.map((node) => (
+                      <tr key={node.name}>
+                        <td className="px-6 py-3 font-medium text-[#f1f3f5]">{node.name}</td>
+                        <td className="px-6 py-3 font-mono text-xs text-[#9aa3b2]">{node.url}</td>
+                        <td
+                          className={`px-6 py-3 font-mono text-xs ${
+                            node.state === 'connected'
+                              ? 'text-[#22c55e]'
+                              : node.state === 'connecting'
+                                ? 'text-[#f59e0b]'
+                                : 'text-[#ef4444]'
+                          }`}
+                        >
+                          {node.state}
+                        </td>
+                        <td className="px-6 py-3 font-mono text-xs text-[#f1f3f5]">
+                          {node.playingPlayers}/{node.players}
+                        </td>
+                        <td className="px-6 py-3 font-mono text-xs text-[#9aa3b2] text-right">
+                          {node.cpuLoad !== null ? `${node.cpuLoad}%` : '—'} /{' '}
+                          {node.memoryUsedMb !== null ? `${node.memoryUsedMb} MB` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
 
+            {/* Runtime Diagnostics */}
+            <section className="bg-[#14171c] border border-[#252a33] rounded-lg overflow-hidden">
+              <div className="px-6 py-4 border-b border-[#252a33]">
+                <h2 className="text-lg font-semibold text-[#f1f3f5]">Chẩn đoán hệ thống</h2>
+              </div>
               <dl className="divide-y divide-[#252a33] text-sm">
                 <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">Môi trường</dt>
+                  <dt className="text-[#9aa3b2]">Audio Engine</dt>
                   <dd className="font-mono text-xs text-[#f1f3f5]">
-                    {diagnostics?.environment
-                      ? `${diagnostics.environment.nodeEnv} (${diagnostics.environment.runtimeHost})`
+                    {diagnostics?.audioEngine || 'NodeLink / Lavalink v4 (Shoukaku)'}
+                  </dd>
+                </div>
+                <div className="px-6 py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[#9aa3b2]">Nguồn tìm kiếm mặc định</dt>
+                  <dd className="font-mono text-xs text-[#f1f3f5]">
+                    {diagnostics?.searchSource || config?.searchSource || 'ytsearch'}
+                  </dd>
+                </div>
+                <div className="px-6 py-3 flex items-center justify-between gap-4">
+                  <dt className="text-[#9aa3b2]">Node.js / Môi trường</dt>
+                  <dd className="font-mono text-xs text-[#f1f3f5]">
+                    {diagnostics
+                      ? `${diagnostics.nodeVersion} · ${diagnostics.environment?.runtimeHost || '—'}`
                       : '—'}
                   </dd>
                 </div>
                 <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">Node.js / JS runtime</dt>
-                  <dd className="font-mono text-xs text-[#f1f3f5] truncate max-w-[380px]">
-                    {diagnostics?.nodeVersion || '—'}
-                    {diagnostics?.jsRuntime ? ` · ${diagnostics.jsRuntime}` : ''}
-                  </dd>
-                </div>
-                <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">yt-dlp</dt>
-                  <dd className="font-mono tabular-nums text-xs text-[#f1f3f5]">
-                    {diagnostics?.ytDlpVersion || ytDlpVersion}
-                    {diagnostics?.ytDlpPath ? ` (${diagnostics.ytDlpPath})` : ''}
-                  </dd>
-                </div>
-                <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">ffmpeg</dt>
-                  <dd className="font-mono text-xs text-[#f1f3f5] truncate max-w-[380px]">
-                    {diagnostics?.ffmpegVersion || '—'}
-                  </dd>
-                </div>
-                <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">discord.js / @discordjs/voice</dt>
-                  <dd className="font-mono text-xs text-[#f1f3f5]">
-                    {diagnostics?.voice
-                      ? `${diagnostics.voice.discordJsVersion || '?'} / ${diagnostics.voice.voiceLibVersion || '?'}`
-                      : '—'}
-                  </dd>
-                </div>
-                <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">DAVE E2EE (@snazzah/davey)</dt>
+                  <dt className="text-[#9aa3b2]">Discord Bot</dt>
                   <dd
                     className={`font-mono text-xs ${
-                      diagnostics?.dave?.loaded
-                        ? 'text-[#22c55e]'
-                        : diagnostics
-                          ? 'text-[#ef4444]'
-                          : 'text-[#9aa3b2]'
-                    }`}
-                  >
-                    {diagnostics?.dave?.loaded
-                      ? `v${diagnostics.dave.version || '?'} (protocol v${diagnostics.dave.protocolVersion ?? '?'})`
-                      : diagnostics
-                        ? 'Chưa tải (lỗi 4017)'
-                        : '—'}
-                  </dd>
-                </div>
-                <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">Discord Gateway</dt>
-                  <dd
-                    className={`font-mono text-xs ${
-                      diagnostics?.discord?.online ? 'text-[#22c55e]' : 'text-[#9aa3b2]'
+                      diagnostics?.discord?.online ? 'text-[#22c55e]' : 'text-[#ef4444]'
                     }`}
                   >
                     {diagnostics?.discord
                       ? diagnostics.discord.online
-                        ? `Online · ${diagnostics.discord.tag || diagnostics.discord.username || '?'} · ${diagnostics.discord.guildsCount} guild`
+                        ? `Online · ${diagnostics.discord.tag || diagnostics.discord.username} · ${diagnostics.discord.guildsCount} guild`
                         : 'Offline'
                       : '—'}
-                  </dd>
-                </div>
-                <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">Sự kiện Voice gần nhất</dt>
-                  <dd className="font-mono text-xs text-[#f1f3f5] text-right truncate max-w-[380px]">
-                    {diagnostics?.discord?.lastVoiceEvent
-                      ? `${diagnostics.discord.lastVoiceEvent.status}${
-                          diagnostics.discord.lastVoiceEvent.closeCode !== null
-                            ? ` (code ${diagnostics.discord.lastVoiceEvent.closeCode} ${diagnostics.discord.lastVoiceEvent.label || ''})`
-                            : ''
-                        } · ${diagnostics.discord.lastVoiceEvent.guildName}`
-                      : 'Chưa có phiên thoại nào'}
                   </dd>
                 </div>
                 <div className="px-6 py-3 flex items-center justify-between gap-4">
@@ -1438,8 +1174,12 @@ export default function App() {
                         <span className={diagnostics.secrets.CLIENT_ID ? 'text-[#22c55e]' : 'text-[#ef4444]'}>
                           CLIENT_ID:{diagnostics.secrets.CLIENT_ID ? 'OK' : 'THIẾU'}
                         </span>
-                        <span className={diagnostics.secrets.YTDLP_COOKIES_BASE64 ? 'text-[#22c55e]' : 'text-[#9aa3b2]'}>
-                          COOKIES_B64:{diagnostics.secrets.YTDLP_COOKIES_BASE64 ? 'OK' : 'Không'}
+                        <span
+                          className={
+                            diagnostics.secrets.NODELINK_NODES ? 'text-[#22c55e]' : 'text-[#f59e0b]'
+                          }
+                        >
+                          NODES:{diagnostics.secrets.NODELINK_NODES ? 'OK' : 'THIẾU'}
                         </span>
                       </>
                     ) : (
@@ -1447,128 +1187,26 @@ export default function App() {
                     )}
                   </dd>
                 </div>
-                <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">Nguồn cookies đang dùng</dt>
-                  <dd className="font-mono text-xs text-[#f1f3f5]">
-                    {diagnostics?.cookiesSource || cookieInfo?.source || 'none'}
-                  </dd>
-                </div>
-                <div className="px-6 py-3 flex items-center justify-between gap-4">
-                  <dt className="text-[#9aa3b2]">Proxy yt-dlp</dt>
-                  <dd className="font-mono text-xs text-[#f1f3f5]">
-                    {diagnostics ? (diagnostics.proxyConfigured ? 'Đã bật' : 'Không') : '—'}
-                  </dd>
-                </div>
               </dl>
-            </section>
-
-            {/* Cookies management */}
-            <section className="bg-[#14171c] border border-[#252a33] rounded-lg p-6 space-y-5">
-              <div className="flex flex-wrap items-baseline justify-between gap-4">
-                <h2 className="text-lg font-semibold text-[#f1f3f5]">Cookies YouTube</h2>
-                <span className="text-xs text-[#9aa3b2] font-mono tabular-nums">
-                  {cookieInfo?.exists
-                    ? `Đang dùng: ${cookieInfo.source || 'file'}${
-                        cookieInfo.lastUpdated
-                          ? ` · ${new Date(cookieInfo.lastUpdated).toLocaleString('vi-VN')}`
-                          : ''
-                      }`
-                    : 'Chưa có cookies'}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 bg-[#1a1e25] border border-[#252a33] rounded-md px-4 py-3 text-xs">
-                <div className="text-[#9aa3b2] space-y-0.5">
-                  <div>
-                    File tạm <code className="font-mono text-[#f1f3f5]">{cookieInfo?.cookieFile?.path || 'cookies/cookie.txt'}</code>:{' '}
-                    {cookieInfo?.cookieFile?.exists ? (
-                      <span className="font-mono text-[#f1f3f5]">
-                        Có ({cookieInfo.cookieFile.sizeBytes} bytes ·{' '}
-                        {cookieInfo.cookieFile.validBasic ? 'đúng định dạng Netscape' : 'cần kiểm tra định dạng'})
-                      </span>
-                    ) : (
-                      <span className="font-mono text-[#707a8a]">Không có</span>
-                    )}
-                  </div>
-                  <div className="text-[#707a8a]">
-                    Ưu tiên: file cookies/cookie.txt nếu mới hơn lúc khởi động, ngược lại dùng YTDLP_COOKIES_BASE64.
-                  </div>
-                </div>
-                {cookieInfo?.cookieFile?.exists && (
-                  <button
-                    type="button"
-                    onClick={handleDeleteCookieFile}
-                    disabled={uploadingCookie}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-[#ef4444]/50 text-[#ef4444] hover:bg-[#ef4444]/10 disabled:opacity-40 whitespace-nowrap cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    Xóa file tạm
-                  </button>
-                )}
-              </div>
-
-              <label className="block border border-dashed border-[#252a33] hover:border-[#3b82f6] bg-[#1a1e25] rounded-md px-5 py-6 text-center cursor-pointer transition-colors">
-                <input
-                  type="file"
-                  accept=".txt"
-                  onChange={handleCookieUpload}
-                  disabled={uploadingCookie}
-                  className="sr-only"
-                />
-                <div className="inline-flex items-center gap-2 text-sm text-[#f1f3f5]">
-                  <Upload className="w-4 h-4 text-[#9aa3b2]" aria-hidden="true" />
-                  <span>{uploadingCookie ? 'Đang tải lên...' : 'Chọn file cookies.txt (Netscape)'}</span>
-                </div>
-                <p className="mt-1.5 text-xs text-[#707a8a]">
-                  Đích tải lên: {activeTargetLabel}
-                </p>
-              </label>
-
-              <div className="space-y-2">
-                <textarea
-                  value={cookieTextDraft}
-                  onChange={(e) => setCookieTextDraft(e.target.value)}
-                  rows={4}
-                  placeholder="Hoặc dán trực tiếp nội dung cookies.txt tại đây..."
-                  className="w-full bg-[#1a1e25] border border-[#252a33] rounded-md p-3 text-xs font-mono text-[#f1f3f5] placeholder:text-[#707a8a]"
-                />
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={handleSaveCookieText}
-                    disabled={uploadingCookie || !cookieTextDraft.trim()}
-                    className="px-4 py-2 text-sm font-medium bg-[#1a1e25] hover:bg-[#252a33] disabled:opacity-40 border border-[#252a33] text-[#f1f3f5] rounded-md transition-colors cursor-pointer"
-                  >
-                    Lưu nội dung cookie
-                  </button>
-                </div>
-              </div>
-
-              <ol className="list-decimal list-inside space-y-1.5 text-sm text-[#9aa3b2] pt-3 border-t border-[#252a33]">
-                <li>Mở cửa sổ ẩn danh mới và đăng nhập bằng tài khoản Google phụ.</li>
-                <li>Truy cập youtube.com/robots.txt trong cùng tab đó.</li>
-                <li>Xuất file cookies.txt và đóng ngay cửa sổ ẩn danh.</li>
-                <li>Trên Render nên mã hóa bằng <code className="font-mono text-xs text-[#f1f3f5]">base64 -w 0 cookies/cookie.txt</code> rồi đặt vào <code className="font-mono text-xs text-[#f1f3f5]">YTDLP_COOKIES_BASE64</code>.</li>
-              </ol>
             </section>
           </div>
         )}
 
-        {/* === TAB 3: DEPLOY GUIDE === */}
+        {/* === TAB 3: DEPLOY === */}
         {activeTab === 'deploy' && (
           <div className="space-y-8 max-w-3xl">
             <section className="bg-[#14171c] border border-[#252a33] rounded-lg overflow-hidden">
               <div className="px-6 py-4 border-b border-[#252a33]">
-                <h2 className="text-lg font-semibold text-[#f1f3f5]">Cấu hình Render (Docker)</h2>
+                <h2 className="text-lg font-semibold text-[#f1f3f5]">Triển khai Render Blueprint (Bot + NodeLink)</h2>
               </div>
               <table className="w-full text-left text-sm">
                 <tbody className="divide-y divide-[#252a33]">
                   {[
-                    { k: 'Runtime', v: 'Docker (./Dockerfile)' },
-                    { k: 'Health Check Path', v: '/health' },
-                    { k: 'Start Command', v: 'node dist/server.cjs' },
+                    { k: 'Blueprint', v: 'render.yaml (tạo tự động 2 service: baomusic-nodelink + baomusic-discord-bot)' },
+                    { k: 'NodeLink Docker', v: './nodelink/Dockerfile (ghcr.io/performanc/nodelink:latest)' },
+                    { k: 'Bot Docker', v: './Dockerfile (không còn ffmpeg/yt-dlp)' },
+                    { k: 'Health Check (Bot)', v: '/health' },
                     { k: 'URL công khai', v: DEFAULT_RENDER_URL },
-                    { k: 'UptimeRobot ping', v: `${DEFAULT_RENDER_URL}/health` },
                   ].map((row) => (
                     <tr key={row.k}>
                       <th className="px-6 py-3 font-medium text-[#9aa3b2] w-48">{row.k}</th>
@@ -1599,6 +1237,32 @@ export default function App() {
             </section>
 
             <section className="bg-[#14171c] border border-[#252a33] rounded-lg overflow-hidden">
+              <div className="px-6 py-4 border-b border-[#252a33] flex items-center justify-between">
+                <h2 className="text-lg font-semibold text-[#f1f3f5]">Mẫu NODELINK_NODES (nhiều node)</h2>
+                <button
+                  type="button"
+                  onClick={() => copyText(EXAMPLE_NODES_JSON.replace(/\s+/g, ' '), 'nodes_json')}
+                  className="inline-flex items-center gap-1 text-xs text-[#9aa3b2] hover:text-[#f1f3f5] cursor-pointer"
+                >
+                  {copiedKey === 'nodes_json' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#22c55e]" />
+                      Đã chép
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      Chép 1 dòng
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="p-5 text-xs font-mono text-[#f1f3f5] overflow-x-auto bg-[#111419]">
+                {EXAMPLE_NODES_JSON}
+              </pre>
+            </section>
+
+            <section className="bg-[#14171c] border border-[#252a33] rounded-lg overflow-hidden">
               <div className="px-6 py-4 border-b border-[#252a33]">
                 <h2 className="text-lg font-semibold text-[#f1f3f5]">Biến môi trường</h2>
               </div>
@@ -1607,18 +1271,16 @@ export default function App() {
                   {[
                     { name: 'BOT_TOKEN', desc: 'Token Discord Bot (bắt buộc)' },
                     { name: 'CLIENT_ID', desc: 'Application ID của bot (bắt buộc)' },
-                    { name: 'PORT', desc: 'Cổng HTTP (Render tự cấp, mặc định 3000)' },
-                    { name: 'YTDLP_COOKIES_BASE64', desc: 'Cookies YouTube mã hóa base64' },
-                    { name: 'YTDLP_PROXY', desc: 'Proxy residential/ISP tùy chọn cho yt-dlp' },
-                    { name: 'AUDIO_SOURCE_PRIORITY', desc: 'youtube (mặc định) hoặc soundcloud (tránh đốt cookies)' },
-                    { name: 'PIPED_API_URL', desc: 'Endpoint Piped tự host tùy chọn để lấy audio YouTube' },
-                    { name: 'INVIDIOUS_URL', desc: 'Endpoint Invidious tự host tùy chọn để lấy audio YouTube' },
-                    { name: 'COBALT_API_URL', desc: 'Endpoint Cobalt tự host tùy chọn để lấy audio YouTube' },
+                    { name: 'NODELINK_NODES', desc: 'Mảng JSON danh sách node NodeLink / Lavalink v4 (alias: LAVALINK_NODES)' },
+                    { name: 'NODELINK_HOST', desc: 'Host đơn lẻ nếu không dùng NODELINK_NODES (alias: LAVALINK_HOST)' },
+                    { name: 'NODELINK_PORT', desc: 'Cổng node đơn lẻ (443 cho TLS, 2333 cho WS)' },
+                    { name: 'NODELINK_PASSWORD', desc: 'Mật khẩu node đơn lẻ (alias: LAVALINK_PASSWORD)' },
+                    { name: 'NODELINK_SECURE', desc: 'true nếu dùng wss:// / https:// (mặc định false)' },
+                    { name: 'NODELINK_SEARCH_SOURCE', desc: 'ytsearch (mặc định), ytmsearch, scsearch, spsearch' },
                     { name: 'DASHBOARD_URL', desc: 'URL trả về cho lệnh /dashboard' },
-                    { name: 'DASHBOARD_ALLOWED_ORIGINS', desc: 'Origin bổ sung được phép CORS' },
                     { name: 'DASHBOARD_API_KEY', desc: 'Khóa bảo vệ các API điều khiển (tùy chọn)' },
-                    { name: 'SPOTIFY_CLIENT_ID', desc: 'Tùy chọn để đọc metadata Spotify' },
-                    { name: 'SPOTIFY_CLIENT_SECRET', desc: 'Tùy chọn để đọc metadata Spotify' },
+                    { name: 'SPOTIFY_CLIENT_ID', desc: 'Fallback metadata Spotify nếu NodeLink không hỗ trợ trực tiếp' },
+                    { name: 'SPOTIFY_CLIENT_SECRET', desc: 'Fallback metadata Spotify nếu NodeLink không hỗ trợ trực tiếp' },
                   ].map((env) => (
                     <tr key={env.name}>
                       <td className="px-6 py-3 font-mono text-xs text-[#f1f3f5] whitespace-nowrap">

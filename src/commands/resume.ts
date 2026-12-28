@@ -15,7 +15,7 @@ export const resumeCommand = {
       });
     }
 
-    const resumed = queue.resume();
+    const resumed = await queue.resume();
     if (resumed) {
       await interaction.reply({
         content: `▶️ Đã tiếp tục phát bài hát: **${queue.currentTrack.title}**!`,

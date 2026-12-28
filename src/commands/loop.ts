@@ -27,7 +27,7 @@ export const loopCommand = {
     }
 
     const mode = interaction.options.getString('mode', true) as 'off' | 'track' | 'queue';
-    queue.loopMode = mode;
+    queue.setLoopMode(mode);
 
     let modeViet = '';
     if (mode === 'off') modeViet = 'TẮT LẶP';

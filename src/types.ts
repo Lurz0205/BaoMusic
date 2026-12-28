@@ -1,32 +1,46 @@
 /**
- * Types representing the music track, queue state, and system configurations.
+ * Types representing tracks, queue state, NodeLink/Lavalink v4 nodes, and bot status.
  */
+
+export type TrackSource = 'youtube' | 'soundcloud' | 'spotify' | 'unknown';
 
 export interface TrackData {
   title: string;
+  author?: string;
   url: string;
   thumbnail?: string;
   duration: number; // in seconds
   durationString: string;
+  isStream?: boolean;
   requestedBy: {
     username: string;
     avatarUrl?: string;
   };
-  source: 'youtube' | 'unknown' | 'spotify' | 'soundcloud';
+  source: TrackSource;
 }
 
-export interface QueueAudioMeta {
-  sourceLabel: 'yt' | 'sc' | 'direct';
-  formatId: string;
-  acodec: string;
-  ext: string;
-  abr: number | null;
-  asr: number | null;
-  mode: 'passthrough-opus' | 'ffmpeg-libopus' | 'ffmpeg-raw-pcm';
-  encoder: string;
-  bitrateKbps: number;
-  filterSummary: string;
-  channelBitrateKbps: number | null;
+export interface LavalinkNodeConfig {
+  name: string;
+  host: string;
+  port: number;
+  password: string;
+  secure: boolean;
+  group?: string;
+}
+
+export interface LavalinkNodeStatus {
+  name: string;
+  host: string;
+  port: number;
+  url: string;
+  secure: boolean;
+  state: 'connected' | 'connecting' | 'disconnecting' | 'disconnected';
+  players: number;
+  playingPlayers: number;
+  cpuLoad: number | null;
+  memoryUsedMb: number | null;
+  uptimeSec: number | null;
+  penalties: number;
 }
 
 export interface QueueState {
@@ -40,14 +54,12 @@ export interface QueueState {
   loopMode: 'off' | 'track' | 'queue';
   volume: number;
   bassBoostDb: number;
-  normalize: boolean;
-  audioMode: QueueAudioMeta['mode'] | null;
-  audioMeta: QueueAudioMeta | null;
-  channelBitrateKbps: number | null;
   is247: boolean;
   channelName: string | null;
   voiceChannelId: string | null;
   playbackDuration: number;
+  nodeName: string | null;
+  playerPing: number;
 }
 
 export interface BotStatus {
@@ -58,9 +70,9 @@ export interface BotStatus {
   guildsCount: number;
   uptime: number; // in seconds
   activePlayersCount: number;
-  hasCookies: boolean;
   isConfigured: boolean;
-  daveLoaded?: boolean;
+  connectedNodes: number;
+  totalNodes: number;
 }
 
 export interface CommandInfo {

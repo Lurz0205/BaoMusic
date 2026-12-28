@@ -18,10 +18,11 @@ export const skipCommand = {
       });
     }
 
-    const skipped = queue.skip();
+    const title = queue.currentTrack.title;
+    const skipped = await queue.skip();
     if (skipped) {
       await interaction.reply({
-        content: `⏭️ Đã bỏ qua bài hát: **${queue.currentTrack.title}**!`,
+        content: `⏭️ Đã bỏ qua bài hát: **${title}**!`,
       });
     } else {
       await interaction.reply({

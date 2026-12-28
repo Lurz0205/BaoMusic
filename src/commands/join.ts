@@ -1,5 +1,4 @@
 import { ChatInputCommandInteraction, GuildMember, SlashCommandBuilder } from 'discord.js';
-import { joinVoiceChannel } from '@discordjs/voice';
 import { playerManager } from '../music/PlayerManager.js';
 import { logger } from '../utils/logger.js';
 
@@ -20,8 +19,6 @@ export const joinCommand = {
     }
 
     const botMember = interaction.guild?.members.me;
-    
-    // Check voice permissions
     if (botMember && !voiceChannel.permissionsFor(botMember).has(['Connect', 'Speak'])) {
       return interaction.reply({
         content: '❌ Bot không có quyền truy cập (`Connect`) hoặc quyền nói (`Speak`) trong kênh thoại của bạn!',
@@ -30,42 +27,24 @@ export const joinCommand = {
     }
 
     try {
-      // Connect to voice channel
-      const connection = joinVoiceChannel({
-        channelId: voiceChannel.id,
+      const queue = await playerManager.connect({
         guildId: voiceChannel.guild.id,
-        adapterCreator: voiceChannel.guild.voiceAdapterCreator,
-        selfDeaf: true,
-        selfMute: false,
+        guildName: voiceChannel.guild.name,
+        shardId: voiceChannel.guild.shardId,
+        voiceChannelId: voiceChannel.id,
+        channelName: voiceChannel.name,
+        textChannelId: interaction.channelId || undefined,
       });
 
-      // Register or update GuildQueue in PlayerManager
-      const existingQueue = playerManager.get(voiceChannel.guild.id);
-      if (!existingQueue) {
-        playerManager.create(
-          voiceChannel.guild.id,
-          voiceChannel.guild.name,
-          connection,
-          voiceChannel.id,
-          voiceChannel.name,
-          interaction.channelId || undefined
-        );
-      } else {
-        existingQueue.replaceConnection(connection, voiceChannel.id, voiceChannel.name);
-        if (interaction.channelId) {
-          existingQueue.textChannelId = interaction.channelId;
-        }
-      }
-
       await interaction.reply({
-        content: `✅ Đã kết nối thành công vào kênh thoại: **${voiceChannel.name}**!`,
+        content: `✅ Đã kết nối vào kênh thoại **${voiceChannel.name}** (node: \`${queue.nodeName || 'NodeLink'}\`)!`,
       });
     } catch (err: any) {
       logger.error('Error executing /join:', err);
       await interaction.reply({
-        content: `❌ Gặp sự cố khi cố gắng tham gia kênh thoại: ${err.message}`,
+        content: `❌ Gặp sự cố khi tham gia kênh thoại: ${err.message}`,
         ephemeral: true,
       });
     }
-  }
+  },
 };

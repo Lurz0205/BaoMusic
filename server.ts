@@ -2,25 +2,18 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
-import multer from 'multer';
-import ffmpegStatic from 'ffmpeg-static';
 import { createServer as createViteServer } from 'vite';
 import { config } from './src/config/index.js';
 import {
-  collectRuntimeDiagnostics,
-  ensureYtDlp,
-  getYtDlpVersion,
-  logStartupDiagnostics,
-} from './src/extractor/index.js';
-import {
+  getBotClient,
+  getBotStatus,
+  setBotStateChangeListener,
   startBot,
   stopBot,
-  getBotStatus,
-  getBotClient,
-  setBotStateChangeListener,
 } from './src/music/bot-client.js';
-import { getLastVoiceEvent } from './src/music/voice-diagnostics.js';
+import { getLavalinkNodesStatus } from './src/music/lavalink.js';
 import { playerManager } from './src/music/PlayerManager.js';
+import { Track } from './src/music/Track.js';
 import { registerHealthRoutes } from './src/server/health.js';
 import {
   createSyncHub,
@@ -30,16 +23,6 @@ import {
 import { logger } from './src/utils/logger.js';
 
 dotenv.config();
-
-// Fallback ffmpeg location for local dev when system ffmpeg is absent
-if (!process.env.FFMPEG_PATH && ffmpegStatic) {
-  process.env.FFMPEG_PATH = ffmpegStatic;
-}
-
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 2 * 1024 * 1024 },
-});
 
 function sanitizeEnvValue(val: string): string {
   return val.replace(/[\r\n"]/g, '').trim();
@@ -55,15 +38,15 @@ async function bootstrap() {
   // --- CORS for two-way sync across Render & AI Studio preview ---
   registerCorsMiddleware(app);
 
-  // Build unified snapshot shared by /api/state and SSE /api/events
+  // Unified snapshot shared by /api/state and SSE /api/events
   const getConfigPayload = () => ({
     isConfigured: config.isConfigured,
-    hasCookies: config.hasCookies,
     clientId: config.clientId,
-    cookiePath: config.cookiePath,
     tokenSet: config.token.length > 0,
     dashboardUrl: config.dashboardUrl,
     keyProtected: config.dashboardApiKey.length > 0,
+    searchSource: config.searchSource,
+    nodesCount: config.lavalinkNodes.length,
   });
 
   const getGuildsPayload = () => {
@@ -87,6 +70,7 @@ async function bootstrap() {
     queues: playerManager.listStates(),
     config: getConfigPayload(),
     guilds: getGuildsPayload(),
+    nodes: getLavalinkNodesStatus(),
   });
 
   const syncHub = createSyncHub(getSnapshot);
@@ -109,6 +93,10 @@ async function bootstrap() {
     res.json(getConfigPayload());
   });
 
+  app.get('/api/nodes', (_req, res) => {
+    res.json({ nodes: getLavalinkNodesStatus() });
+  });
+
   app.post('/api/config', requireDashboardKeyIfConfigured, async (req, res) => {
     const rawToken = typeof req.body?.token === 'string' ? req.body.token : '';
     const rawClientId = typeof req.body?.clientId === 'string' ? req.body.clientId : '';
@@ -124,7 +112,6 @@ async function bootstrap() {
       const envContent = [
         `BOT_TOKEN="${token}"`,
         `CLIENT_ID="${clientId}"`,
-        `YTDLP_COOKIES_PATH="${sanitizeEnvValue(config.cookiePath)}"`,
         `PORT=${config.port}`,
         '',
       ].join('\n');
@@ -150,134 +137,29 @@ async function bootstrap() {
     }
   });
 
-  // Cookie management endpoints
-  app.get('/api/settings/cookies', (_req, res) => {
-    const resolved = config.resolvedCookieSource;
-    const cookieFile = config.cookieFileInfo;
-    let lastUpdated: string | null = null;
-
-    if (resolved.path && fs.existsSync(resolved.path)) {
-      try {
-        lastUpdated = fs.statSync(resolved.path).mtime.toISOString();
-      } catch {
-        lastUpdated = null;
-      }
-    }
-
-    res.json({
-      exists: resolved.source !== 'none',
-      source: resolved.source,
-      lastUpdated,
-      path: config.cookiePath,
-      hasBase64: config.hasBase64Cookies,
-      cookieFile,
-      priority:
-        'File cookies/cookie.txt được ưu tiên nếu mới hơn lúc khởi động; xóa file để quay về YTDLP_COOKIES_BASE64.',
-    });
-  });
-
-  app.delete('/api/settings/cookies', requireDashboardKeyIfConfigured, (_req, res) => {
-    try {
-      const targetPath = config.writableCookiePath;
-      if (fs.existsSync(targetPath)) {
-        fs.unlinkSync(targetPath);
-        logger.info(`Removed local cookie file at ${config.cookiePath}`);
-      }
-      syncHub.broadcast('cookies');
-      const resolved = config.resolvedCookieSource;
-      res.json({
-        success: true,
-        source: resolved.source,
-        message:
-          resolved.source === 'base64'
-            ? 'Đã xóa file cookies/cookie.txt tạm. Bot đã quay về dùng YTDLP_COOKIES_BASE64.'
-            : 'Đã xóa file cookies/cookie.txt.',
-      });
-    } catch (err: any) {
-      logger.error('Failed to delete local cookie file:', err);
-      res.status(500).json({ success: false, message: `Lỗi xóa file cookie: ${err.message}` });
-    }
-  });
-
-  app.post('/api/settings/cookies', requireDashboardKeyIfConfigured, upload.single('cookieFile'), async (req, res) => {
-    if (!req.file) {
-      return res.status(400).json({ success: false, message: 'Không có file nào được tải lên!' });
-    }
-
-    try {
-      const content = req.file.buffer.toString('utf8');
-      if (!content.trim()) {
-        return res.status(400).json({ success: false, message: 'File cookies.txt trống!' });
-      }
-
-      const targetPath = config.writableCookiePath;
-      const cookieDir = path.dirname(targetPath);
-      if (!fs.existsSync(cookieDir)) {
-        fs.mkdirSync(cookieDir, { recursive: true });
-      }
-
-      fs.writeFileSync(targetPath, req.file.buffer, { mode: 0o600 });
-      try {
-        fs.chmodSync(targetPath, 0o600);
-      } catch {
-        // Ignore on filesystems that don't support chmod
-      }
-
-      logger.success(`Updated cookies.txt at ${config.cookiePath}`);
-      syncHub.broadcast('cookies');
-      res.json({ success: true, message: 'Đã cập nhật file cookies.txt thành công!' });
-    } catch (err: any) {
-      logger.error('Failed to save cookie file:', err);
-      res.status(500).json({ success: false, message: `Lỗi khi lưu file cookie: ${err.message}` });
-    }
-  });
-
-  app.post('/api/cookie', requireDashboardKeyIfConfigured, async (req, res) => {
-    const cookieText = typeof req.body?.cookieText === 'string' ? req.body.cookieText : '';
-    if (!cookieText.trim()) {
-      return res.status(400).json({ success: false, message: 'Nội dung cookie trống!' });
-    }
-
-    try {
-      const targetPath = config.writableCookiePath;
-      const cookieDir = path.dirname(targetPath);
-      if (!fs.existsSync(cookieDir)) {
-        fs.mkdirSync(cookieDir, { recursive: true });
-      }
-
-      fs.writeFileSync(targetPath, cookieText, { encoding: 'utf8', mode: 0o600 });
-      logger.success(`Custom cookies.txt saved to ${config.cookiePath}`);
-      syncHub.broadcast('cookies');
-      res.json({ success: true, message: 'Lưu cookie.txt thành công!' });
-    } catch (err: any) {
-      logger.error('Failed to save cookie file:', err);
-      res.status(500).json({ success: false, message: `Lỗi ghi file cookie: ${err.message}` });
-    }
-  });
-
   app.get('/api/status', (_req, res) => {
     res.json(getBotStatus());
   });
 
-  app.get('/api/diagnostics', async (_req, res) => {
-    try {
-      const diag = await collectRuntimeDiagnostics();
-      const status = getBotStatus();
-      const client = getBotClient();
-      res.json({
-        ...diag,
-        discord: {
-          online: status.online,
-          username: status.username,
-          tag: client?.user?.tag || null,
-          guildsCount: status.guildsCount,
-          latency: status.latency,
-          lastVoiceEvent: getLastVoiceEvent(),
-        },
-      });
-    } catch (err: any) {
-      res.status(500).json({ success: false, message: err?.message || String(err) });
-    }
+  app.get('/api/diagnostics', (_req, res) => {
+    const status = getBotStatus();
+    const client = getBotClient();
+    const nodes = getLavalinkNodesStatus();
+    res.json({
+      environment: config.environmentInfo,
+      nodeVersion: process.version,
+      audioEngine: 'NodeLink / Lavalink v4 (Shoukaku)',
+      searchSource: config.searchSource,
+      secrets: config.secretsPresence,
+      nodes,
+      discord: {
+        online: status.online,
+        username: status.username,
+        tag: client?.user?.tag || null,
+        guildsCount: status.guildsCount,
+        latency: status.latency,
+      },
+    });
   });
 
   app.post('/api/restart-bot', requireDashboardKeyIfConfigured, async (_req, res) => {
@@ -285,7 +167,7 @@ async function bootstrap() {
       await stopBot();
       await startBot();
       syncHub.broadcast('restart');
-      res.json({ success: true, message: 'Đã khởi động lại bot' });
+      res.json({ success: true, message: 'Đã khởi động lại bot & kết nối NodeLink' });
     } catch (err: any) {
       res.status(500).json({ success: false, message: err.message });
     }
@@ -301,7 +183,7 @@ async function bootstrap() {
     res.json(playerManager.listStates());
   });
 
-  app.post('/api/control', requireDashboardKeyIfConfigured, (req, res) => {
+  app.post('/api/control', requireDashboardKeyIfConfigured, async (req, res) => {
     const { guildId, action, value } = req.body || {};
 
     if (!guildId || !action) {
@@ -315,36 +197,40 @@ async function bootstrap() {
 
     try {
       if (action === 'previous') {
-        const ok = queue.previous();
+        const ok = await queue.previous();
         return res.json({
           success: ok,
           message: ok ? 'Đã quay lại bài hát trước đó!' : 'Không có bài trước đó.',
         });
       }
       if (action === 'skip') {
-        queue.skip();
-        return res.json({ success: true, message: 'Đã bỏ qua bài hát hiện tại!' });
+        const ok = await queue.skip();
+        return res.json({ success: ok, message: ok ? 'Đã bỏ qua bài hát hiện tại!' : 'Không có bài đang phát.' });
       }
       if (action === 'pause') {
-        queue.pause();
+        await queue.pause();
         return res.json({ success: true, message: 'Đã tạm dừng trình phát nhạc!' });
       }
       if (action === 'resume') {
-        queue.resume();
+        await queue.resume();
         return res.json({ success: true, message: 'Đã tiếp tục phát nhạc!' });
       }
       if (action === 'stop') {
         queue.stop();
         return res.json({ success: true, message: 'Đã dừng phát và làm trống hàng đợi!' });
       }
+      if (action === 'seek') {
+        const sec = parseInt(String(value), 10);
+        if (!Number.isNaN(sec)) {
+          const ok = await queue.seek(sec);
+          return res.json({ success: ok, message: ok ? `Đã tua tới ${sec}s` : 'Bài này không hỗ trợ tua.' });
+        }
+      }
       if (action === 'volume') {
         const vol = parseInt(String(value), 10);
         if (!Number.isNaN(vol)) {
           queue.setVolume(vol);
-          return res.json({
-            success: true,
-            message: `Đã đặt âm lượng ${queue.volume}%${queue.currentResource?.volume ? '' : ' (áp dụng từ bài tiếp theo để giữ Opus passthrough sạch tiếng)'}`,
-          });
+          return res.json({ success: true, message: `Đã đặt âm lượng ${queue.volume}%` });
         }
       }
       if (action === 'bassboost') {
@@ -355,19 +241,10 @@ async function bootstrap() {
             success: true,
             message:
               queue.bassBoostDb > 0
-                ? `Đã bật Bass +${queue.bassBoostDb}dB (kèm pre-gain & alimiter, áp dụng từ bài tiếp theo).`
-                : 'Đã tắt Bass Boost (áp dụng từ bài tiếp theo).',
+                ? `Đã bật Bass +${queue.bassBoostDb} dB (EQ trực tiếp trên NodeLink).`
+                : 'Đã tắt Bass Boost.',
           });
         }
-      }
-      if (action === 'normalize') {
-        queue.setNormalize(Boolean(value));
-        return res.json({
-          success: true,
-          message: queue.normalize
-            ? 'Đã bật chuẩn hóa âm lượng (loudnorm, áp dụng từ bài tiếp theo).'
-            : 'Đã tắt chuẩn hóa âm lượng (áp dụng từ bài tiếp theo).',
-        });
       }
       if (action === 'loop') {
         if (value === 'off' || value === 'track' || value === 'queue') {
@@ -383,7 +260,7 @@ async function bootstrap() {
         queue.shuffle();
         return res.json({ success: true, message: 'Đã xáo trộn hàng chờ!' });
       }
-      res.status(400).json({ success: false, message: 'Hành động không hợp lệ' });
+      return res.status(400).json({ success: false, message: 'Hành động không hợp lệ' });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -402,45 +279,34 @@ async function bootstrap() {
       const guild = client.guilds.cache.get(guildId);
       if (!guild) throw new Error('Không tìm thấy server!');
 
-      let queue = playerManager.get(guildId);
+      const existingQueue = playerManager.get(guildId);
+      const targetVoiceId = voiceChannelId || existingQueue?.voiceChannelId;
+      if (!targetVoiceId) throw new Error('Thiếu kênh thoại để join!');
 
-      if (!queue) {
-        if (!voiceChannelId) throw new Error('Thiếu kênh thoại để join!');
+      const channel = guild.channels.cache.get(targetVoiceId);
+      if (!channel || channel.type !== 2) throw new Error('Kênh thoại không hợp lệ!');
 
-        const { joinVoiceChannel } = await import('@discordjs/voice');
-        const channel = guild.channels.cache.get(voiceChannelId);
-        if (!channel || channel.type !== 2) throw new Error('Kênh thoại không hợp lệ!');
-
-        const connection = joinVoiceChannel({
-          channelId: channel.id,
-          guildId: guild.id,
-          adapterCreator: guild.voiceAdapterCreator,
-          selfDeaf: true,
-          selfMute: false,
-        });
-
-        queue = playerManager.create(
-          guild.id,
-          guild.name,
-          connection,
-          channel.id,
-          channel.name,
-          textChannelId || undefined
-        );
-      } else if (textChannelId) {
-        queue.textChannelId = textChannelId;
-      }
-
-      const { Track } = await import('./src/music/Track.js');
-      const tracks = await Track.from(String(query), { username: 'Dashboard' });
+      const { tracks, playlistName } = await Track.from(String(query), { username: 'Dashboard' });
       if (tracks.length === 0) throw new Error('Không tìm thấy kết quả!');
+
+      const queue = await playerManager.connect({
+        guildId: guild.id,
+        guildName: guild.name,
+        shardId: guild.shardId,
+        voiceChannelId: channel.id,
+        channelName: channel.name,
+        textChannelId: textChannelId || undefined,
+      });
 
       await queue.addTracks(tracks);
       syncHub.broadcast('play');
 
       res.json({
         success: true,
-        message: `Đã thêm: ${tracks[0].title}${tracks.length > 1 ? ` và ${tracks.length - 1} bài khác` : ''}`,
+        message:
+          tracks.length > 1
+            ? `Đã thêm playlist "${playlistName || 'Playlist'}" (${tracks.length} bài)`
+            : `Đã thêm: ${tracks[0].title}`,
       });
     } catch (err: any) {
       logger.error('API Play Error:', err);
@@ -455,32 +321,6 @@ async function bootstrap() {
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ success: false, message: err.message });
-    }
-  });
-
-  app.post('/api/settings/update-ytdlp', requireDashboardKeyIfConfigured, async (_req, res) => {
-    try {
-      logger.info('Manual yt-dlp update requested from dashboard');
-      const binaryPath = await ensureYtDlp(true);
-      const version = await getYtDlpVersion();
-      res.json({
-        success: true,
-        message: `Đã cập nhật yt-dlp lên phiên bản mới nhất: ${version}`,
-        path: binaryPath,
-        version,
-      });
-    } catch (err: any) {
-      logger.error('Manual yt-dlp update failed:', err);
-      res.status(500).json({ success: false, message: `Lỗi cập nhật yt-dlp: ${err.message}` });
-    }
-  });
-
-  app.get('/api/settings/ytdlp-version', async (_req, res) => {
-    try {
-      const version = await getYtDlpVersion();
-      res.json({ version });
-    } catch {
-      res.status(500).json({ version: 'Unknown' });
     }
   });
 
@@ -507,11 +347,8 @@ async function bootstrap() {
   const server = app.listen(PORT, '0.0.0.0', () => {
     logger.success(`Server listening on http://0.0.0.0:${PORT} (health: /health)`);
 
-    // Do not block port binding/health checks while initializing yt-dlp & Discord
     void (async () => {
       try {
-        await ensureYtDlp(false);
-        await logStartupDiagnostics();
         await startBot();
         syncHub.broadcast('startup');
       } catch (err) {
@@ -520,7 +357,7 @@ async function bootstrap() {
     })();
   });
 
-  // Graceful shutdown for Render/Docker SIGTERM & Ctrl+C SIGINT
+  // Graceful shutdown
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;

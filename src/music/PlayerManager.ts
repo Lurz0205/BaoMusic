@@ -1,7 +1,16 @@
-import { VoiceConnection } from '@discordjs/voice';
 import { GuildQueue } from './GuildQueue.js';
+import { getShoukaku, hasConnectedNode } from './lavalink.js';
 import { logger } from '../utils/logger.js';
 import { QueueState } from '../types.js';
+
+export interface ConnectQueueOptions {
+  guildId: string;
+  guildName: string;
+  shardId: number;
+  voiceChannelId: string;
+  channelName: string;
+  textChannelId?: string;
+}
 
 export class PlayerManager {
   private static instance: PlayerManager;
@@ -44,30 +53,46 @@ export class PlayerManager {
     return this.queues.has(guildId);
   }
 
-  public create(
-    guildId: string,
-    guildName: string,
-    connection: VoiceConnection,
-    voiceChannelId: string,
-    channelName: string,
-    textChannelId?: string
-  ): GuildQueue {
-    const existing = this.queues.get(guildId);
+  /**
+   * Connects to a voice channel via Shoukaku / NodeLink and creates or updates the GuildQueue.
+   */
+  public async connect(options: ConnectQueueOptions): Promise<GuildQueue> {
+    const existing = this.queues.get(options.guildId);
     if (existing) {
-      logger.warn(`Replacing existing GuildQueue for "${guildName}" (${guildId}).`, 'QUEUE');
-      existing.destroy();
+      if (existing.voiceChannelId !== options.voiceChannelId) {
+        existing.moveToChannel(options.voiceChannelId, options.channelName);
+      }
+      if (options.textChannelId) {
+        existing.textChannelId = options.textChannelId;
+      }
+      return existing;
     }
 
+    const shoukaku = getShoukaku();
+    if (!shoukaku || !hasConnectedNode()) {
+      throw new Error(
+        'Chưa có NodeLink / Lavalink v4 node nào đang kết nối! Vui lòng kiểm tra cấu hình NODELINK_NODES hoặc NODELINK_HOST.'
+      );
+    }
+
+    const player = await shoukaku.joinVoiceChannel({
+      guildId: options.guildId,
+      channelId: options.voiceChannelId,
+      shardId: options.shardId,
+      deaf: true,
+      mute: false,
+    });
+
     const queue = new GuildQueue(
-      guildId,
-      guildName,
-      connection,
-      voiceChannelId,
-      channelName,
-      textChannelId,
+      options.guildId,
+      options.guildName,
+      player,
+      options.voiceChannelId,
+      options.channelName,
+      options.textChannelId,
       () => {
-        this.queues.delete(guildId);
-        logger.info(`Removed GuildQueue for guild: ${guildId}`, 'QUEUE');
+        this.queues.delete(options.guildId);
+        logger.info(`Removed GuildQueue for guild: ${options.guildId}`, 'QUEUE');
         this.notifyChange();
       },
       () => {
@@ -75,8 +100,11 @@ export class PlayerManager {
       }
     );
 
-    this.queues.set(guildId, queue);
-    logger.success(`Created GuildQueue for "${guildName}" (${guildId}) in "${channelName}"`, 'QUEUE');
+    this.queues.set(options.guildId, queue);
+    logger.success(
+      `Created NodeLink GuildQueue for "${options.guildName}" (${options.guildId}) in "${options.channelName}" on node "${player.node.name}"`,
+      'QUEUE'
+    );
     this.notifyChange();
     return queue;
   }

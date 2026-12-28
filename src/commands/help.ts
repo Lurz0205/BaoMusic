@@ -1,4 +1,5 @@
 import { ChatInputCommandInteraction, EmbedBuilder, SlashCommandBuilder } from 'discord.js';
+import { EMBED_COLORS } from '../utils/embeds.js';
 
 export const helpCommand = {
   data: new SlashCommandBuilder()
@@ -7,26 +8,47 @@ export const helpCommand = {
 
   async execute(interaction: ChatInputCommandInteraction) {
     const embed = new EmbedBuilder()
-      .setColor('#5865F2')
-      .setTitle('🎵 Discord Music Bot Help Menu')
-      .setDescription('Bot phát nhạc chất lượng cao, độ trễ thấp và hoàn toàn miễn phí!')
+      .setColor(EMBED_COLORS.primary)
+      .setAuthor({
+        name: 'BaoMusic  •  Hướng dẫn sử dụng',
+        iconURL: interaction.client.user?.displayAvatarURL() || undefined,
+      })
+      .setTitle('Điều khiển nhạc qua NodeLink (Lavalink v4)')
+      .setDescription(
+        'Hỗ trợ **YouTube · SoundCloud · Spotify** với nút bấm tương tác trực tiếp, thanh tiến trình thời gian thực và Bass Boost EQ tức thì.'
+      )
       .addFields(
-        { 
-          name: '🎤 Lệnh kết nối & hệ thống', 
-          value: '`join`: Mời bot vào phòng Voice của bạn.\n`leave`: Cho bot rời phòng Voice.\n`247`: Kích hoạt chế độ treo phòng 24/7.\n`dashboard`: Lấy link bảng điều khiển Web.\n`ping`: Kiểm tra độ trễ mạng.\n`help`: Xem bảng hướng dẫn này.' 
+        {
+          name: '🎵 Phát & Điều khiển',
+          value: [
+            '`/play` — Tìm kiếm hoặc dán link nhạc/playlist (có gợi ý tự động)',
+            '`/pause` · `/resume` — Tạm dừng / tiếp tục bài đang phát',
+            '`/skip` · `/stop` — Bỏ qua bài / dừng phát và xóa hàng chờ',
+            '`/volume` — Chỉnh âm lượng tức thì (0–120%)',
+          ].join('\n'),
         },
-        { 
-          name: '🎶 Lệnh điều khiển nhạc', 
-          value: '`play`: Phát nhạc qua tên bài hát, link YT/Spotify/SoundCloud (hỗ trợ gợi ý tự động!).\n`pause`: Tạm dừng phát nhạc.\n`resume`: Tiếp tục phát nhạc.\n`skip`: Bỏ qua bài hát hiện tại.\n`stop`: Dừng phát và xóa toàn bộ hàng đợi.\n*(Nút ⏮️ trên thẻ Đang phát cho phép quay lại bài trước đó.)*' 
+        {
+          name: '📋 Hàng đợi & Trải nghiệm',
+          value: [
+            '`/nowplaying` — Thẻ bài đang phát kèm đầy đủ nút điều khiển',
+            '`/queue` — Xem hàng chờ có phân trang, trộn & làm mới',
+            '`/loop` — Chế độ lặp: Tắt / 1 bài / Hàng chờ',
+            '`/shuffle` · `/remove` · `/clear` — Sắp xếp danh sách phát',
+          ].join('\n'),
         },
-        { 
-          name: '📋 Quản lý hàng đợi (Queue)', 
-          value: '`queue`: Xem danh sách nhạc đang chờ.\n`nowplaying`: Xem chi tiết bài hát đang phát.\n`loop`: Chuyển chế độ lặp (Tắt, Lặp 1 Bài, Lặp Hàng Đợi).\n`shuffle`: Tráo trộn thứ tự các bài trong hàng đợi.\n`remove`: Xóa bài hát tại vị trí chỉ định.\n`clear`: Xóa sạch hàng đợi (giữ lại bài đang phát).\n`volume`: Điều chỉnh âm lượng bot (0-100%).' 
+        {
+          name: '⚙️ Hệ thống',
+          value: [
+            '`/join` · `/leave` — Gọi bot vào / rời kênh thoại',
+            '`/247` — Bật/tắt chế độ treo phòng 24/7',
+            '`/dashboard` — Mở bảng điều khiển Web đồng bộ thời gian thực',
+            '`/ping` — Kiểm tra độ trễ Discord & NodeLink nodes',
+          ].join('\n'),
         }
       )
-      .setFooter({ text: 'Gợi ý: Hãy nhập /play để tìm kiếm và phát nhạc nhanh chóng!' })
+      .setFooter({ text: 'Mẹo: Bấm nút 🎛️ Bass trên thẻ Đang phát để tăng EQ mà không gián đoạn nhạc.' })
       .setTimestamp();
 
     await interaction.reply({ embeds: [embed] });
-  }
+  },
 };
